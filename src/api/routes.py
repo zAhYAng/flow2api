@@ -1320,26 +1320,19 @@ async def predict_video_long_running(
     elif model_config.get("video_type") not in {"t2v", "omni"}:
         return JSONResponse(status_code=400, content=_build_gemini_error_payload(400, "Model requires an input image"))
     try:
-        name = await _ensure_generation_handler().submit_gemini_video(
-            model=resolved, prompt=prompt, images=images, reference_images=reference_images,
+        from ..services.local_video_ops import local_video_ops
+        return await local_video_ops.start_local_operation(
+            _ensure_generation_handler(),
+            model=resolved,
+            prompt=prompt,
+            images=images,
+            reference_images=reference_images,
         )
-        return {"name": name, "done": False}
-    except ValueError as exc:
-        return JSONResponse(status_code=503, content=_build_gemini_error_payload(503, str(exc)))
     except Exception as exc:
-        logging.getLogger(__name__).exception("[GEMINI VIDEO] Submission failed")
-        reason = " ".join(str(exc).split())[:500] or type(exc).__name__
-        if "MODEL_ACCESS_DENIED" in reason:
-            return JSONResponse(
-                status_code=403,
-                content=_build_gemini_error_payload(
-                    403,
-                    "Selected Flow account cannot access this video model; choose an available model or account",
-                ),
-            )
+        logging.getLogger(__name__).exception("[GEMINI VIDEO] Local operation dispatch failed")
         return JSONResponse(
-            status_code=502,
-            content=_build_gemini_error_payload(502, f"Video submission failed: {reason}"),
+            status_code=500,
+            content=_build_gemini_error_payload(500, f"Video dispatch failed: {exc}"),
         )
 
 
@@ -1350,7 +1343,8 @@ async def predict_video_long_running(
 async def poll_video_operation(operation_id: str, raw_request: Request, model: Optional[str] = None, api_key: str = Depends(verify_api_key_flexible)):
     name = f"operations/{operation_id}"
     try:
-        operation = await _ensure_generation_handler().get_gemini_video_operation(name)
+        from ..services.local_video_ops import local_video_ops
+        operation = await local_video_ops.get_local_operation(_ensure_generation_handler(), name)
     except Exception as exc:
         debug_logger.log_error(f"[GEMINI VIDEO] Poll failed: {exc}")
         return JSONResponse(status_code=502, content=_build_gemini_error_payload(502, "Video status lookup failed"))
@@ -1430,23 +1424,38 @@ async def generate_content(
 
         request_base_url = _get_request_base_url(raw_request)
 
-        payload = _enrich_payload_with_direct_url(
-            _parse_handler_result(
-                await _collect_non_stream_result(
-                    normalized.model,
-                    normalized.prompt,
-                    normalized.images,
-                    base_url_override=request_base_url,
-                    video_media_id=normalized.video_media_id,
-                    target_token_id=normalized.target_token_id,
-                )
-            )
-        )
-        if "error" in payload:
-            return _build_gemini_error_response_from_handler(payload)
+        from ..services.local_video_ops import stream_json_with_keepalive
 
-        return JSONResponse(
-            content=await _build_gemini_success_payload(payload, normalized.model)
+        async def _run_generate_content():
+            try:
+                payload = _enrich_payload_with_direct_url(
+                    _parse_handler_result(
+                        await _collect_non_stream_result(
+                            normalized.model,
+                            normalized.prompt,
+                            normalized.images,
+                            base_url_override=request_base_url,
+                            video_media_id=normalized.video_media_id,
+                            target_token_id=normalized.target_token_id,
+                        )
+                    )
+                )
+                if "error" in payload:
+                    return _build_gemini_error_response_from_handler(payload)
+                return await _build_gemini_success_payload(payload, normalized.model)
+            except HTTPException as exc:
+                return _build_gemini_error_payload(exc.status_code, str(exc.detail))
+            except Exception as exc:
+                return _build_gemini_error_payload(500, str(exc))
+
+        return StreamingResponse(
+            stream_json_with_keepalive(_run_generate_content),
+            media_type="application/json",
+            headers={
+                "Cache-Control": "no-cache",
+                "Connection": "keep-alive",
+                "X-Accel-Buffering": "no",
+            },
         )
 
     except HTTPException as exc:
