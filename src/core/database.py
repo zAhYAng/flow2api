@@ -5,10 +5,11 @@ import aiosqlite
 import json
 import re
 from contextlib import asynccontextmanager
-from datetime import date, datetime
+from datetime import date, datetime, timedelta, timezone, tzinfo
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 from typing import Optional, List, Dict, Any
 from pathlib import Path
-from .config import DEFAULT_YESCAPTCHA_TASK_TYPE, normalize_yescaptcha_task_type
+from .config import DEFAULT_YESCAPTCHA_TASK_TYPE, normalize_yescaptcha_task_type, config
 from .models import (
     Token,
     TokenStats,
@@ -51,9 +52,46 @@ class Database:
         await db.execute(f"PRAGMA busy_timeout = {self._busy_timeout_ms}")
         await db.execute("PRAGMA foreign_keys = ON")
 
+    def _business_timezone(self) -> tzinfo:
+        """Return the configured business timezone, with a safe product default."""
+        timezone_name = getattr(config, "stats_timezone", "Asia/Shanghai")
+        try:
+            return ZoneInfo(timezone_name)
+        except (ZoneInfoNotFoundError, TypeError):
+            try:
+                return ZoneInfo("Asia/Shanghai")
+            except ZoneInfoNotFoundError:
+                return timezone(timedelta(hours=8))
+
+    def _business_now(self) -> datetime:
+        """Return the current instant rendered in the business timezone."""
+        return datetime.now(timezone.utc).astimezone(self._business_timezone())
+
     def _current_stats_date(self) -> str:
         """Return the logical date used by daily token statistics."""
-        return date.today().isoformat()
+        return self._business_now().date().isoformat()
+
+    def _current_stats_utc_window(self) -> tuple[str, str]:
+        """Return the current business-day bounds as UTC SQLite timestamps."""
+        business_now = self._business_now()
+        local_start = business_now.replace(hour=0, minute=0, second=0, microsecond=0)
+        local_end = local_start + timedelta(days=1)
+        return (
+            local_start.astimezone(timezone.utc).strftime("%Y-%m-%d %H:%M:%S"),
+            local_end.astimezone(timezone.utc).strftime("%Y-%m-%d %H:%M:%S"),
+        )
+
+    def _business_utc_offset_modifier(self) -> str:
+        """Return a SQLite datetime modifier matching the current business timezone offset."""
+        offset = self._business_now().utcoffset() or timedelta(0)
+        minutes = int(offset.total_seconds() // 60)
+        return f"{minutes:+d} minutes"
+
+    def _stats_days_start_utc(self, days_back: int) -> str:
+        """Return the UTC SQLite timestamp for midnight `days_back` days before today."""
+        business_now = self._business_now()
+        local_start = business_now.replace(hour=0, minute=0, second=0, microsecond=0) - timedelta(days=days_back)
+        return local_start.astimezone(timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
 
     @staticmethod
     def _normalize_video_duration(value: Any) -> Optional[int]:
@@ -1396,6 +1434,9 @@ class Database:
             token_data = dict(token_row) if token_row else {}
             stats_data = dict(stats_row) if stats_row else {}
 
+            day_start_utc, day_end_utc = self._current_stats_utc_window()
+            tz_mod = self._business_utc_offset_modifier()
+
             video_logs_cursor = await db.execute("""
                 SELECT request_body, created_at
                 FROM request_logs
@@ -1407,15 +1448,18 @@ class Database:
                 cost = self._estimate_video_credit_cost(row[0])
                 total_video_credits += cost
                 created_at = str(row[1] or "")
-                if created_at.startswith(today) or created_at.split(" ")[0] == today:
+                if day_start_utc <= created_at < day_end_utc:
                     today_video_credits += cost
 
             # 统计今日明细、成功率、平均耗时
-            today_req_cursor = await db.execute("""
+            today_req_cursor = await db.execute(
+                """
                 SELECT operation, status_code, duration, request_body
                 FROM request_logs
-                WHERE date(created_at, 'localtime') = date('now', 'localtime')
-            """)
+                WHERE created_at >= ? AND created_at < ?
+                """,
+                (day_start_utc, day_end_utc),
+            )
             today_rows = await today_req_cursor.fetchall()
             today_total_calls = len(today_rows)
             today_success_calls = 0
@@ -1477,15 +1521,18 @@ class Database:
             )
 
             # 24小时柱状分布 (按图片 / 视频分别统计)
-            c24 = await db.execute("""
-                SELECT strftime('%H', datetime(created_at, 'localtime')) as hr,
+            c24 = await db.execute(
+                """
+                SELECT strftime('%H', datetime(created_at, ?)) as hr,
                        SUM(CASE WHEN operation = 'generate_image' OR operation = '图片兜底' THEN 1 ELSE 0 END) as img_count,
                        SUM(CASE WHEN operation = 'generate_video' OR operation = '视频兜底' THEN 1 ELSE 0 END) as vid_count,
                        count(*) as total
                 FROM request_logs
-                WHERE date(created_at, 'localtime') = date('now', 'localtime')
+                WHERE created_at >= ? AND created_at < ?
                 GROUP BY hr
-            """)
+                """,
+                (tz_mod, day_start_utc, day_end_utc),
+            )
             c24_rows = await c24.fetchall()
             hr_map_total = {r[0]: r[3] for r in c24_rows}
             hr_map_img = {r[0]: r[1] for r in c24_rows}
@@ -1495,32 +1542,40 @@ class Database:
             timeline_24h_video = [hr_map_vid.get(f"{i:02d}", 0) for i in range(24)]
 
             # 7天分布
-            c7 = await db.execute("""
-                SELECT strftime('%m/%d', datetime(created_at, 'localtime')) as dy,
+            start_7d_utc = self._stats_days_start_utc(6)
+            c7 = await db.execute(
+                """
+                SELECT strftime('%m/%d', datetime(created_at, ?)) as dy,
                        SUM(CASE WHEN operation = 'generate_image' OR operation = '图片兜底' THEN 1 ELSE 0 END) as img_count,
                        SUM(CASE WHEN operation = 'generate_video' OR operation = '视频兜底' THEN 1 ELSE 0 END) as vid_count,
                        count(*) as total
                 FROM request_logs
-                WHERE date(created_at, 'localtime') >= date('now', 'localtime', '-6 days')
-                GROUP BY date(created_at, 'localtime')
-                ORDER BY date(created_at, 'localtime') ASC
-            """)
+                WHERE created_at >= ?
+                GROUP BY date(datetime(created_at, ?))
+                ORDER BY date(datetime(created_at, ?)) ASC
+                """,
+                (tz_mod, start_7d_utc, tz_mod, tz_mod),
+            )
             timeline_7d = [
                 {"day": r[0], "count": r[3], "images": r[1], "videos": r[2]}
                 for r in await c7.fetchall()
             ]
 
             # 30天分布
-            c30 = await db.execute("""
-                SELECT strftime('%m/%d', datetime(created_at, 'localtime')) as dy,
+            start_30d_utc = self._stats_days_start_utc(29)
+            c30 = await db.execute(
+                """
+                SELECT strftime('%m/%d', datetime(created_at, ?)) as dy,
                        SUM(CASE WHEN operation = 'generate_image' OR operation = '图片兜底' THEN 1 ELSE 0 END) as img_count,
                        SUM(CASE WHEN operation = 'generate_video' OR operation = '视频兜底' THEN 1 ELSE 0 END) as vid_count,
                        count(*) as total
                 FROM request_logs
-                WHERE date(created_at, 'localtime') >= date('now', 'localtime', '-29 days')
-                GROUP BY date(created_at, 'localtime')
-                ORDER BY date(created_at, 'localtime') ASC
-            """)
+                WHERE created_at >= ?
+                GROUP BY date(datetime(created_at, ?))
+                ORDER BY date(datetime(created_at, ?)) ASC
+                """,
+                (tz_mod, start_30d_utc, tz_mod, tz_mod),
+            )
             timeline_30d = [
                 {"day": r[0], "count": r[3], "images": r[1], "videos": r[2]}
                 for r in await c30.fetchall()
@@ -3179,8 +3234,10 @@ class Database:
         """Get today's generation summary and account breakdown statistics"""
         async with self._connect() as db:
             db.row_factory = aiosqlite.Row
+            day_start_utc, day_end_utc = self._current_stats_utc_window()
 
-            cursor = await db.execute("""
+            cursor = await db.execute(
+                """
                 SELECT
                     count(*) as total_calls,
                     coalesce(sum(case when status_code = 200 then 1 else 0 end), 0) as success_calls,
@@ -3189,8 +3246,10 @@ class Database:
                     coalesce(sum(case when operation = 'generate_video' or operation = '视频兜底' then 1 else 0 end), 0) as video_calls,
                     coalesce(round(avg(case when status_code = 200 and duration > 0 then duration end), 1), 0) as avg_duration
                 FROM request_logs
-                WHERE date(created_at, 'localtime') = date('now', 'localtime')
-            """)
+                WHERE created_at >= ? AND created_at < ?
+                """,
+                (day_start_utc, day_end_utc),
+            )
             summary_row = await cursor.fetchone()
             summary = dict(summary_row) if summary_row else {}
 
@@ -3211,7 +3270,7 @@ class Database:
             succ_rate = round(succ_c / total_c * 100, 1) if total_c > 0 else 100.0
 
             return {
-                "date": date.today().isoformat(),
+                "date": self._current_stats_date(),
                 "total_calls": total_c,
                 "success_calls": succ_c,
                 "failed_calls": summary.get("failed_calls", 0),
