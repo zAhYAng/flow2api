@@ -9,6 +9,8 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
+from pathlib import Path
 import time
 from typing import Any, Dict, List, Optional
 import urllib.request
@@ -49,11 +51,22 @@ async def _cdp_call(
             return data
 
 
+def _resolve_db_path() -> Path:
+    env_path = os.getenv("FLOW_DB_PATH", "").strip()
+    if env_path:
+        return Path(env_path)
+    return Path(__file__).resolve().parent.parent.parent / "data" / "flow.db"
+
+
 def _get_active_token_cookies() -> Optional[list]:
     """从数据库读取任意一个活跃账号的有效 Google Cookies，用于宿主机 Chrome 掉登录时的自愈修复。"""
+    db_path = _resolve_db_path()
+    if not db_path.exists():
+        return None
+    conn = None
     try:
         import sqlite3
-        conn = sqlite3.connect("/app/data/flow.db", timeout=2)
+        conn = sqlite3.connect(str(db_path), timeout=2)
         rows = conn.execute(
             "SELECT google_cookies FROM tokens WHERE is_active=1 AND google_cookies IS NOT NULL AND google_cookies != '' ORDER BY id ASC"
         ).fetchall()
@@ -66,6 +79,12 @@ def _get_active_token_cookies() -> Optional[list]:
                 pass
     except Exception:
         pass
+    finally:
+        if conn is not None:
+            try:
+                conn.close()
+            except Exception:
+                pass
     return None
 
 
