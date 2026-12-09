@@ -513,8 +513,9 @@ class CurrentFlowClientMixin:
         max_retries: int,
         unusual_activity_hits: int,
     ) -> Optional[str]:
-        """外部/非内置打码仅在同号最后一次重试时，
-        自动切换为本机内置浏览器打码 (`personal`) 做备用兜底。"""
+        """外部/非内置打码仅在同号最后一次重试时切换备用兜底：
+        - `extension` 自动切换为团队打码 (`FLOW2API_TEAM_CAPTCHA_METHOD`)
+        - 其他外部打码仅在显式开启 FLOW_RETRY_FALLBACK_TO_PERSONAL=true 时切换本机内置浏览器 (`personal`)。"""
         if retry_attempt <= 0:
             return None
         runtime_cfg = self._get_runtime_config()
@@ -534,6 +535,8 @@ class CurrentFlowClientMixin:
                 from ..core.config import FLOW2API_TEAM_CAPTCHA_METHOD
 
                 return FLOW2API_TEAM_CAPTCHA_METHOD
+            if os.getenv("FLOW_RETRY_FALLBACK_TO_PERSONAL", "").strip().lower() not in {"1", "true", "yes", "on"}:
+                return None
             return "personal"
         return None
 
