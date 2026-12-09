@@ -21,7 +21,7 @@ services:
     environment:
       - TZ=Asia/Shanghai
       - PYTHONUNBUFFERED=1
-      - ALLOW_DOCKER_HEADED_CAPTCHA=true
+      - ALLOW_DOCKER_HEADED_CAPTCHA=false
       - PERSONAL_BROWSER_HEADLESS=0
       - BROWSER_EXECUTABLE_PATH=/usr/local/lib/python3.11/site-packages/playwright/driver/package/.local-browsers/chromium-1248/chrome-linux64/chrome
     restart: unless-stopped
