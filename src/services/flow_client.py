@@ -5668,6 +5668,12 @@ class _FlowClientBase(FlowFrontendMixin):
                 token_id=token_id,
             )
             if api_result is None:
+                if os.getenv("FLOW_RETRY_FALLBACK_TO_PERSONAL", "").strip().lower() not in {"1", "true", "yes", "on"}:
+                    debug_logger.log_warning(
+                        f"[reCAPTCHA {captcha_method}] 获取 token 失败，已禁用自动回退 personal（如需开启请设置 FLOW_RETRY_FALLBACK_TO_PERSONAL=true）"
+                    )
+                    self._set_request_fingerprint(None)
+                    return None, None
                 debug_logger.log_warning(
                     f"[reCAPTCHA {captcha_method}] 获取 token 失败 (上游服务可能异常或502)，自动回退到容器内置无头浏览器 (personal) 打码..."
                 )

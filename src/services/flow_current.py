@@ -10,6 +10,7 @@ import base64
 import hashlib
 import io
 import json
+import os
 import random
 import re
 import time
@@ -513,7 +514,9 @@ class CurrentFlowClientMixin:
         unusual_activity_hits: int,
     ) -> Optional[str]:
         """外部/非内置打码在同号最后一次重试（或首次命中 Google 风控后的补试）时，
-        自动切换为本机内置浏览器打码 (`personal`) 做备用兜底。"""
+        仅在显式开启 FLOW_RETRY_FALLBACK_TO_PERSONAL=true 时切换本机内置浏览器打码 (`personal`)。"""
+        if os.getenv("FLOW_RETRY_FALLBACK_TO_PERSONAL", "").strip().lower() not in {"1", "true", "yes", "on"}:
+            return None
         if retry_attempt <= 0:
             return None
         runtime_cfg = self._get_runtime_config()

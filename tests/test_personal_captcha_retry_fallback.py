@@ -38,6 +38,35 @@ def _build_client(captcha_method: str = "flow2api_team", max_retries: int = 3):
 
 
 class TestPersonalCaptchaRetryFallback(unittest.IsolatedAsyncioTestCase):
+    async def test_retry_does_not_fallback_to_personal_by_default(self):
+        client = _build_client(captcha_method="flow2api_team", max_retries=3)
+        client._get_recaptcha_token = AsyncMock(side_effect=[
+            ("team-tok-1", None),
+            ("team-tok-2", None),
+        ])
+        client._current_rpc = AsyncMock(side_effect=[
+            RuntimeError("Flow frontend RPC rejected: rpc=ogiZ0b, error=PUBLIC_ERROR_UNUSUAL_ACTIVITY"),
+            {"ok": True},
+        ])
+        client._normalize_frontend_image_generation_response = MagicMock(return_value={"media": [{"url": "https://img/0.png"}]})
+
+        with patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("FLOW_RETRY_FALLBACK_TO_PERSONAL", None)
+            result, _, trace = await client.generate_image(
+                at="at-1",
+                project_id="p1",
+                prompt="sunset",
+                model_name="BELUGA",
+                aspect_ratio="IMAGE_ASPECT_RATIO_LANDSCAPE",
+                token_id=6,
+                google_cookies="cookie=1",
+            )
+        self.assertEqual(result["media"][0]["url"], "https://img/0.png")
+        self.assertEqual(client._get_recaptcha_token.await_count, 2)
+        for call in client._get_recaptcha_token.await_args_list:
+            self.assertNotIn("method_override", call.kwargs)
+        self.assertNotIn("captcha_method_override", trace["generation_attempts"][1])
+
     async def test_image_switches_to_personal_after_risk_reject(self):
         client = _build_client(captcha_method="flow2api_team", max_retries=3)
         client._get_recaptcha_token = AsyncMock(side_effect=[
@@ -50,15 +79,16 @@ class TestPersonalCaptchaRetryFallback(unittest.IsolatedAsyncioTestCase):
         ])
         client._normalize_frontend_image_generation_response = MagicMock(return_value={"media": [{"url": "https://img/1.png"}]})
 
-        result, _, trace = await client.generate_image(
-            at="at-1",
-            project_id="p1",
-            prompt="sunset",
-            model_name="BELUGA",
-            aspect_ratio="IMAGE_ASPECT_RATIO_LANDSCAPE",
-            token_id=6,
-            google_cookies="cookie=1",
-        )
+        with patch.dict(os.environ, {"FLOW_RETRY_FALLBACK_TO_PERSONAL": "true"}):
+            result, _, trace = await client.generate_image(
+                at="at-1",
+                project_id="p1",
+                prompt="sunset",
+                model_name="BELUGA",
+                aspect_ratio="IMAGE_ASPECT_RATIO_LANDSCAPE",
+                token_id=6,
+                google_cookies="cookie=1",
+            )
         self.assertEqual(result["media"][0]["url"], "https://img/1.png")
         self.assertEqual(client._get_recaptcha_token.await_count, 2)
         self.assertIsNone(client._get_recaptcha_token.await_args_list[0].kwargs.get("method_override"))
@@ -76,15 +106,16 @@ class TestPersonalCaptchaRetryFallback(unittest.IsolatedAsyncioTestCase):
         client._current_rpc = AsyncMock(return_value={"ok": True})
         client._normalize_frontend_image_generation_response = MagicMock(return_value={"media": [{"url": "https://img/2.png"}]})
 
-        result, _, trace = await client.generate_image(
-            at="at-1",
-            project_id="p1",
-            prompt="sunset",
-            model_name="BELUGA",
-            aspect_ratio="IMAGE_ASPECT_RATIO_LANDSCAPE",
-            token_id=6,
-            google_cookies="cookie=1",
-        )
+        with patch.dict(os.environ, {"FLOW_RETRY_FALLBACK_TO_PERSONAL": "true"}):
+            result, _, trace = await client.generate_image(
+                at="at-1",
+                project_id="p1",
+                prompt="sunset",
+                model_name="BELUGA",
+                aspect_ratio="IMAGE_ASPECT_RATIO_LANDSCAPE",
+                token_id=6,
+                google_cookies="cookie=1",
+            )
         self.assertEqual(result["media"][0]["url"], "https://img/2.png")
         self.assertEqual(client._get_recaptcha_token.await_count, 3)
         self.assertIsNone(client._get_recaptcha_token.await_args_list[0].kwargs.get("method_override"))
@@ -126,16 +157,17 @@ class TestPersonalCaptchaRetryFallback(unittest.IsolatedAsyncioTestCase):
         ])
         client._normalize_frontend_video_submission = MagicMock(return_value={"operations": [{"operation": {"name": "op-1"}}]})
 
-        res = await client._current_generate_video(
-            project_id="p1",
-            prompt="cat",
-            model_key="macaron_cookie_t2v_5s",
-            aspect_ratio="VIDEO_ASPECT_RATIO_LANDSCAPE",
-            mode="text",
-            token_id=6,
-            token_video_concurrency=1,
-            google_cookies="cookie=1",
-        )
+        with patch.dict(os.environ, {"FLOW_RETRY_FALLBACK_TO_PERSONAL": "true"}):
+            res = await client._current_generate_video(
+                project_id="p1",
+                prompt="cat",
+                model_key="macaron_cookie_t2v_5s",
+                aspect_ratio="VIDEO_ASPECT_RATIO_LANDSCAPE",
+                mode="text",
+                token_id=6,
+                token_video_concurrency=1,
+                google_cookies="cookie=1",
+            )
         self.assertEqual(res["operations"][0]["operation"]["name"], "op-1")
         self.assertIsNone(client._get_recaptcha_token.await_args_list[0].kwargs.get("method_override"))
         self.assertEqual(client._get_recaptcha_token.await_args_list[1].kwargs.get("method_override"), "personal")
