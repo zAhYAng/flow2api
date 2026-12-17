@@ -132,31 +132,33 @@ class TestOmni360pAnd8KAndCanonicalModels(unittest.TestCase):
             MODEL_CONFIG[resolved_suffix]["upsample"], "UPSAMPLE_IMAGE_RESOLUTION_E"
         )
 
-    def test_15_canonical_models_and_legacy_friendly_compatibility(self):
+    def test_display_model_catalog_and_canonical_alias_compatibility(self):
         catalog = get_friendly_model_aliases()
-        self.assertEqual(len(catalog), 15)
+        self.assertEqual(len(catalog), 12)
         expected = {
-            "nano-banana-3",
-            "gemini-3.1-flash-image",
-            "gemini-3.1-flash-lite-image",
-            "gemini-3.0-pro-image",
-            "gemini-flow-svg",
-            "gemini-flow-layers",
-            "gemini-flow-segments",
-            "omni-1.2-flash",
-            "omni-1.2-flash-extend",
-            "veo-3.1-fast",
-            "veo-3.1-quality",
-            "veo-3.1-lite",
-            "veo-3.1-fast-extend",
-            "veo-3.1-quality-extend",
-            "veo-3.1-lite-extend",
+            "Nano Banana 3",
+            "Nano Banana Pro",
+            "Nano Banana 2.1",
+            "Nano Banana 2 Lite",
+            "Nano Banana 2",
+            "Imagen 4",
+            "Omni 1.2 Flash",
+            "Omni 1.2 Flash Extend",
+            "Omni 1.1 Flash",
+            "Veo 3.1 - Lite",
+            "Veo 3.1 - Fast",
+            "Veo 3.1 - Quality",
         }
         self.assertEqual(set(catalog.keys()), expected)
+        self.assertIn("8k", catalog["Nano Banana 3"])
 
-        # Legacy friendly names still resolve cleanly
+        # Both display names and canonical hyphenated IDs resolve cleanly
         self.assertEqual(
             resolve_model_name("Nano Banana 3", model_config=MODEL_CONFIG),
+            "nano-banana-3-landscape",
+        )
+        self.assertEqual(
+            resolve_model_name("nano-banana-3", model_config=MODEL_CONFIG),
             "nano-banana-3-landscape",
         )
         self.assertEqual(
@@ -179,12 +181,20 @@ class TestOmni360pAnd8KAndCanonicalModels(unittest.TestCase):
             resolve_model_name("Omni 1.2 Flash", model_config=MODEL_CONFIG),
             "omni_1_2_8s",
         )
+        self.assertEqual(
+            resolve_model_name("Omni 1.2 Flash Extend", model_config=MODEL_CONFIG),
+            "omni_1_2_extend_8s",
+        )
 
-        # Gemini catalog advertises predictLongRunning for canonical video models
+        # Gemini catalog advertises predictLongRunning for display video models
         omni_resource = routes._build_gemini_model_resource(
-            "omni-1.2-flash", catalog["omni-1.2-flash"]
+            "Omni 1.2 Flash", catalog["Omni 1.2 Flash"]
         )
         self.assertIn("predictLongRunning", omni_resource["supportedGenerationMethods"])
+        omni_ext_resource = routes._build_gemini_model_resource(
+            "Omni 1.2 Flash Extend", catalog["Omni 1.2 Flash Extend"]
+        )
+        self.assertIn("predictLongRunning", omni_ext_resource["supportedGenerationMethods"])
 
 
 class Test8KUpsampleAndFlowEditorRpcs(unittest.IsolatedAsyncioTestCase):

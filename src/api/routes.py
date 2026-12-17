@@ -170,6 +170,7 @@ def _build_gemini_model_resource(model_id: str, description: str) -> Dict[str, A
     long_running = model_id in {
         "Omni 1.1 Flash",
         "Omni 1.2 Flash",
+        "Omni 1.2 Flash Extend",
         "omni-1.2-flash",
         "omni-1.2-flash-extend",
         "Veo 3.1 - Fast",

@@ -1557,18 +1557,20 @@ def get_base_model_aliases() -> Dict[str, str]:
 
 
 def get_friendly_model_aliases() -> Dict[str, str]:
-    """Return the 15 canonical official Flow models for /v1/models and /v1beta/models.
+    """Return intuitive display model names for /v1/models and /v1beta/models.
 
-    Legacy friendly names (e.g. "Nano Banana 3", "Veo 3.1 - Fast", "Omni 1.2 Flash")
-    remain fully supported via resolve_model_name() for backward compatibility.
+    All canonical hyphenated IDs (e.g. "nano-banana-3", "gemini-3.1-flash-image",
+    "omni-1.2-flash-extend", "veo-3.1-fast") remain fully callable via resolve_model_name().
     """
     aliases: Dict[str, str] = {}
 
     for alias in (
-        "nano-banana-3",
-        "gemini-3.1-flash-image",
-        "gemini-3.1-flash-lite-image",
-        "gemini-3.0-pro-image",
+        "Nano Banana 3",
+        "Nano Banana Pro",
+        "Nano Banana 2.1",
+        "Nano Banana 2 Lite",
+        "Nano Banana 2",
+        "Imagen 4",
     ):
         base = IMAGE_BASE_MODELS[alias]
         aspects = MODEL_SUPPORTED_ASPECTS.get(base, [])
@@ -1579,37 +1581,29 @@ def get_friendly_model_aliases() -> Dict[str, str]:
             desc_parts.append(f"sizes: {', '.join(sizes)}")
         aliases[alias] = f"Image generation - {'; '.join(desc_parts)}"
 
-    aliases["gemini-flow-svg"] = "Flow Layered SVG - layered SVG generation via /v1/flow/images/svg (NY6MHc/IeYTke)"
-    aliases["gemini-flow-layers"] = "Flow Image to Layers - decompose image layers via /v1/flow/images/decompose-layers (b7qELb)"
-    aliases["gemini-flow-segments"] = "Flow Object Segmentation - segment image objects via /v1/flow/images/segments (CsdYNb)"
+    for alias in (
+        "Omni 1.2 Flash",
+        "Omni 1.2 Flash Extend",
+        "Omni 1.1 Flash",
+        "Veo 3.1 - Lite",
+        "Veo 3.1 - Fast",
+        "Veo 3.1 - Quality",
+    ):
+        base = FRIENDLY_VIDEO_ALIASES[alias]
+        display_name = VIDEO_ALIAS_DISPLAY_NAMES.get(alias, alias)
+        if alias == "Omni 1.2 Flash Extend":
+            parameter_hint = "use generationConfig for aspectRatio, durationSeconds (3-10s), and resolution (720p/360p)"
+        elif "1.2" in alias:
+            parameter_hint = "use generationConfig for aspectRatio, durationSeconds (3-15s), and resolution (720p/360p); supports 0-10 images"
+        elif alias == "Omni 1.1 Flash":
+            parameter_hint = "use generationConfig for aspectRatio and durationSeconds (4/6/8/10); 1/2/3+ images select first/last/reference modes"
+        elif alias == "Veo 3.1 - Quality":
+            parameter_hint = "use generationConfig for aspectRatio and imageSize (1080p/4k); durationSeconds is ignored"
+        else:
+            parameter_hint = "use generationConfig for aspectRatio; durationSeconds and imageSize are ignored"
+        aliases[alias] = (
+            f"Video generation - {display_name}; base: {base}; "
+            f"{parameter_hint}"
+        )
 
-    canonical_videos = {
-        "omni-1.2-flash": (
-            "Video generation - Omni 1.2 Flash; supports aspectRatio (16:9/9:16), "
-            "durationSeconds (3-15), imageSize (720p/360p), and 0-10 images"
-        ),
-        "omni-1.2-flash-extend": (
-            "Video generation - Omni 1.2 Flash Extend; supports aspectRatio (16:9/9:16), "
-            "durationSeconds (3-10), and imageSize (720p/360p)"
-        ),
-        "veo-3.1-fast": (
-            "Video generation - Veo 3.1 Fast; supports aspectRatio (16:9/9:16), I2V and R2V"
-        ),
-        "veo-3.1-quality": (
-            "Video generation - Veo 3.1 Quality; supports aspectRatio (16:9/9:16), I2V, and imageSize (1080p/4k)"
-        ),
-        "veo-3.1-lite": (
-            "Video generation - Veo 3.1 Lite; supports aspectRatio (16:9/9:16) and I2V"
-        ),
-        "veo-3.1-fast-extend": (
-            "Video generation - Veo 3.1 Fast Extend; supports aspectRatio (16:9/9:16)"
-        ),
-        "veo-3.1-quality-extend": (
-            "Video generation - Veo 3.1 Quality Extend; supports aspectRatio (16:9/9:16)"
-        ),
-        "veo-3.1-lite-extend": (
-            "Video generation - Veo 3.1 Lite Extend; supports aspectRatio (16:9/9:16)"
-        ),
-    }
-    aliases.update(canonical_videos)
     return aliases
