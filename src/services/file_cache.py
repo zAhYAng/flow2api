@@ -298,6 +298,30 @@ class FileCache:
         Returns:
             Local cache filename
         """
+        if isinstance(url, str) and url.startswith("data:") and ";base64," in url:
+            import base64
+
+            header, b64_payload = url.split(";base64,", 1)
+            mime_type = header[5:].split(";", 1)[0].strip().lower()
+            ext_map = {
+                "image/png": ".png",
+                "image/jpeg": ".jpg",
+                "image/jpg": ".jpg",
+                "image/webp": ".webp",
+                "image/gif": ".gif",
+                "video/mp4": ".mp4",
+            }
+            ext = ext_map.get(mime_type, ".mp4" if media_type == "video" else ".png")
+            raw_bytes = base64.b64decode(b64_payload)
+            filename = f"{hashlib.md5(raw_bytes).hexdigest()}{ext}"
+            file_path = self.cache_dir / filename
+            if not file_path.exists():
+                self._write_cached_content(file_path, raw_bytes)
+            debug_logger.log_info(
+                f"Data URI cached locally: {filename} ({len(raw_bytes)} bytes)"
+            )
+            return filename
+
         filename = self._generate_cache_filename(url, media_type)
         file_path = self.cache_dir / filename
         download_lock = self._download_locks.setdefault(filename, asyncio.Lock())

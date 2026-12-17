@@ -1,5 +1,6 @@
 """Current flow.google.com frontend RPC transport and response adapters."""
 
+import base64
 import json
 import contextvars
 import random
@@ -16,6 +17,10 @@ from curl_cffi.requests.cookies import CurlMorsel
 from ..core.logger import debug_logger
 from .browser_cookie_utils import serialize_cookie_header_for_url
 from .flow_cookies import FlowCookieJar
+
+
+FLOW_SIGNED_IMAGE_URL_PREFIX = "https://lh3.googleusercontent.com/"
+_LH3_SIZE_SUFFIX_RE = re.compile(r"=[a-z][^/=]*$", re.IGNORECASE)
 
 
 class FlowFrontendMixin:
@@ -413,7 +418,13 @@ class FlowFrontendMixin:
     def _find_flow_content_url(cls, value: Any, media_kind: str) -> str:
         if isinstance(value, str):
             marker = f"/{media_kind}/"
-            return value if value.startswith("https://") and marker in value else ""
+            if value.startswith("https://") and marker in value:
+                return value
+            # Since 2026-12-15 Flow returns generated images as signed
+            # lh3.googleusercontent.com/asb/... links without a "/image/" segment.
+            if media_kind == "image" and value.startswith(FLOW_SIGNED_IMAGE_URL_PREFIX):
+                return value
+            return ""
         if isinstance(value, list):
             for item in value:
                 url = cls._find_flow_content_url(item, media_kind)
@@ -425,6 +436,159 @@ class FlowFrontendMixin:
                 if url:
                     return url
         return ""
+
+    @staticmethod
+    def _is_signed_lh3_image_url(url: Any) -> bool:
+        text = str(url or "")
+        return text.startswith(FLOW_SIGNED_IMAGE_URL_PREFIX) and "/image/" not in text
+
+    async def _resolve_signed_image_proxy_url(self) -> Optional[str]:
+        proxy_url = None
+        proxy_manager = getattr(self, "proxy_manager", None)
+        if proxy_manager:
+            if hasattr(proxy_manager, "get_request_proxy_url"):
+                proxy_url = await proxy_manager.get_request_proxy_url()
+            elif hasattr(proxy_manager, "get_proxy_url"):
+                proxy_url = await proxy_manager.get_proxy_url()
+        fingerprint = (
+            self.get_request_fingerprint()
+            if hasattr(self, "get_request_fingerprint")
+            else None
+        )
+        if isinstance(fingerprint, dict) and "proxy_url" in fingerprint:
+            proxy_url = str(fingerprint.get("proxy_url") or "").strip() or None
+        return proxy_url
+
+    async def _inline_signed_frontend_images(
+        self,
+        result: Dict[str, Any],
+        google_cookies: Optional[str] = None,
+        token_id: Optional[int] = None,
+    ) -> Dict[str, Any]:
+        """Download signed lh3 image links with the account session.
+
+        The ogiZ0b response now carries lh3.googleusercontent.com/asb/... links.
+        They redirect to lh3.google.com/rd-asb/...=s512, which only answers with
+        the account's Google cookies and only serves a 512px preview. Follow the
+        redirect with the session, request the original size (=s0) and replace
+        fifeUrl with a data: URI so downstream delivery/caching works without cookies.
+        Links that cannot be fetched are left untouched.
+        """
+        media_list = result.get("media") if isinstance(result, dict) else None
+        targets = []
+        for media in media_list if isinstance(media_list, list) else []:
+            image = media.get("image") if isinstance(media, dict) else None
+            generated = image.get("generatedImage") if isinstance(image, dict) else None
+            if not isinstance(generated, dict):
+                continue
+            url = str(generated.get("fifeUrl") or "")
+            if self._is_signed_lh3_image_url(url):
+                targets.append((generated, url))
+        if not targets:
+            return result
+
+        cookie_storage = await self._resolve_flow_frontend_cookie_storage(
+            google_cookies=google_cookies, token_id=token_id
+        )
+        cookie_storage = self.get_updated_flow_cookies(cookie_storage) or cookie_storage
+        if not cookie_storage:
+            return result
+
+        proxy_url = await self._resolve_signed_image_proxy_url()
+        async with AsyncSession(impersonate="chrome") as session:
+            for generated, url in targets:
+                try:
+                    content, content_type = await self._fetch_signed_flow_image(
+                        session, url, cookie_storage, proxy_url=proxy_url
+                    )
+                except Exception as error:
+                    debug_logger.log_warning(
+                        f"[IMAGE] Failed to download signed Flow image: {error}"
+                    )
+                    continue
+                generated["fifeUrl"] = (
+                    f"data:{content_type};base64,"
+                    + base64.b64encode(content).decode("ascii")
+                )
+        return result
+
+    async def _download_signed_flow_image_base64(
+        self,
+        url: str,
+        google_cookies: Optional[str] = None,
+        token_id: Optional[int] = None,
+    ) -> Optional[str]:
+        if not self._is_signed_lh3_image_url(url):
+            return None
+        cookie_storage = await self._resolve_flow_frontend_cookie_storage(
+            google_cookies=google_cookies, token_id=token_id
+        )
+        cookie_storage = self.get_updated_flow_cookies(cookie_storage) or cookie_storage
+        if not cookie_storage:
+            return None
+        proxy_url = await self._resolve_signed_image_proxy_url()
+        async with AsyncSession(impersonate="chrome") as session:
+            content, _ = await self._fetch_signed_flow_image(
+                session, url, cookie_storage, proxy_url=proxy_url
+            )
+        return base64.b64encode(content).decode("ascii")
+
+    @staticmethod
+    async def _fetch_signed_flow_image(
+        session: AsyncSession,
+        url: str,
+        cookie_storage: str,
+        proxy_url: Optional[str] = None,
+    ) -> tuple[bytes, str]:
+        def headers_for(target: str) -> Dict[str, str]:
+            headers = {
+                "Accept": "image/avif,image/webp,image/png,image/*,*/*;q=0.8",
+                "Referer": "https://flow.google.com/",
+            }
+            cookie_header = serialize_cookie_header_for_url(cookie_storage, target)
+            if cookie_header:
+                headers["Cookie"] = cookie_header
+            return headers
+
+        extra_kwargs: Dict[str, Any] = {}
+        if proxy_url:
+            extra_kwargs["proxy"] = proxy_url
+
+        current = url
+        response = None
+        for _ in range(6):
+            response = await session.get(
+                current,
+                headers=headers_for(current),
+                allow_redirects=False,
+                timeout=90,
+                **extra_kwargs,
+            )
+            location = response.headers.get("location")
+            if response.status_code in (301, 302, 303, 307, 308) and location:
+                current = urljoin(current, location)
+                continue
+            break
+        if response is None or response.status_code != 200 or not response.content:
+            raise RuntimeError(
+                f"HTTP {getattr(response, 'status_code', None)} for signed image link"
+            )
+
+        best = response
+        full_size_url = _LH3_SIZE_SUFFIX_RE.sub("", current) + "=s0"
+        if full_size_url != current:
+            full = await session.get(
+                full_size_url,
+                headers=headers_for(full_size_url),
+                timeout=90,
+                **extra_kwargs,
+            )
+            if full.status_code == 200 and len(full.content or b"") > len(best.content):
+                best = full
+        content_type = (
+            (best.headers.get("content-type") or "image/png").split(";")[0].strip()
+        )
+        return best.content, content_type
 
     @staticmethod
     def _is_uuid(value: Any) -> bool:

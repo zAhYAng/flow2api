@@ -670,6 +670,9 @@ class CurrentFlowClientMixin:
                 )
                 submission_accepted = True
                 result = self._normalize_frontend_image_generation_response(payload)
+                result = await self._inline_signed_frontend_images(
+                    result, google_cookies=google_cookies, token_id=token_id
+                )
                 attempt["success"] = True
                 attempt["duration_ms"] = int((time.time() - started_at) * 1000)
                 trace["generation_attempts"].append(attempt)
@@ -760,7 +763,21 @@ class CurrentFlowClientMixin:
                     int(self._get_runtime_config().upsample_timeout or 300), 90
                 ),
             )
-            return self._find_media_url(payload) or self._find_encoded_media(payload)
+            media_url = self._find_media_url(payload)
+            if media_url and self._is_signed_lh3_image_url(media_url):
+                try:
+                    inlined = await self._download_signed_flow_image_base64(
+                        media_url,
+                        google_cookies=google_cookies,
+                        token_id=token_id,
+                    )
+                    if inlined:
+                        return inlined
+                except Exception as error:
+                    debug_logger.log_warning(
+                        f"[UPSAMPLE] Failed to download signed Flow image: {error}"
+                    )
+            return media_url or self._find_encoded_media(payload)
         finally:
             await self._notify_browser_captcha_request_finished(browser_id)
 
