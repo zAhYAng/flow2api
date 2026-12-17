@@ -1,10 +1,12 @@
 """Current flow.google.com frontend RPC transport and response adapters."""
 
 import base64
+import hashlib
 import json
 import contextvars
 import random
 import re
+import time
 import uuid
 from http.cookiejar import CookieJar
 from typing import Any, Dict, List, Optional, Union
@@ -41,6 +43,16 @@ class FlowFrontendMixin:
                 "flow_cookie_storage", default=None
             )
         self._flow_cookie_storage_ctx.set((original, cookie_jar.export_storage()))
+
+    BOOTSTRAP_CACHE_TTL_SECONDS = 300.0
+    BOOTSTRAP_CACHE_MAX_ENTRIES = 256
+
+    def _get_bootstrap_cache(self) -> Dict[tuple[str, str], Dict[str, Any]]:
+        cache = getattr(self, "_frontend_bootstrap_cache", None)
+        if cache is None:
+            cache = {}
+            self._frontend_bootstrap_cache = cache
+        return cache
 
     STREAM_CHAT_RPC_PATH = (
         "/_/AiSandboxAngularFrontend/data/"
@@ -602,6 +614,34 @@ class FlowFrontendMixin:
         )
 
     @classmethod
+    def _find_uuid_value(
+        cls,
+        value: Any,
+        excluded: Optional[set[str]] = None,
+    ) -> str:
+        excluded_norm = {item.lower() for item in (excluded or set())}
+        if isinstance(value, str):
+            for candidate in re.findall(
+                r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}",
+                value,
+                re.IGNORECASE,
+            ):
+                if candidate.lower() not in excluded_norm:
+                    return candidate
+            return ""
+        if isinstance(value, list):
+            for item in value:
+                candidate = cls._find_uuid_value(item, excluded)
+                if candidate:
+                    return candidate
+        elif isinstance(value, dict):
+            for item in value.values():
+                candidate = cls._find_uuid_value(item, excluded)
+                if candidate:
+                    return candidate
+        return ""
+
+    @classmethod
     def _normalize_frontend_image_generation_response(
         cls, payload: Any
     ) -> Dict[str, Any]:
@@ -626,6 +666,190 @@ class FlowFrontendMixin:
         if not media:
             raise RuntimeError("Flow frontend image RPC returned no downloadable media")
         return {"media": media, "frontendRpc": "ogiZ0b"}
+
+    @staticmethod
+    def _normalize_frontend_segments_response(payload: Any) -> Dict[str, Any]:
+        """Normalize CsdYNb object segmentation response into structured segments."""
+        raw_items = payload
+        if (
+            isinstance(raw_items, list)
+            and len(raw_items) == 1
+            and isinstance(raw_items[0], list)
+        ):
+            if raw_items[0] and isinstance(raw_items[0][0], list) and (
+                not raw_items[0][0]
+                or not isinstance(raw_items[0][0][0], (int, float))
+            ):
+                raw_items = raw_items[0]
+
+        segments: List[Dict[str, Any]] = []
+        if isinstance(raw_items, list):
+            for entry in raw_items:
+                if not isinstance(entry, list) or not entry:
+                    continue
+                box = entry[0] if isinstance(entry[0], list) else []
+                label = (
+                    str(entry[1] or "").strip()
+                    if len(entry) > 1 and entry[1] is not None
+                    else ""
+                )
+                priority = entry[2] if len(entry) > 2 else None
+                segments.append(
+                    {
+                        "box": [int(coord) for coord in box[:4]] if len(box) >= 4 else box,
+                        "label": label,
+                        "priority": int(priority) if isinstance(priority, (int, float)) else priority,
+                    }
+                )
+        return {"segments": segments, "frontendRpc": "CsdYNb"}
+
+    @classmethod
+    def _normalize_frontend_layers_response(cls, payload: Any) -> Dict[str, Any]:
+        """Normalize b7qELb decompose-image-layers response."""
+        layers_raw = (
+            payload[0]
+            if isinstance(payload, list) and payload and isinstance(payload[0], list)
+            else []
+        )
+        layers: List[Dict[str, Any]] = []
+        for idx, item in enumerate(layers_raw):
+            if not isinstance(item, list):
+                continue
+            name = (
+                str(item[0] or "").strip()
+                if len(item) > 0 and item[0] is not None
+                else f"layer-{idx + 1}"
+            )
+            media_id = (
+                str(item[2] or "").strip()
+                if len(item) > 2 and item[2] is not None
+                else ""
+            )
+            if not media_id:
+                media_id = cls._find_uuid_value(item)
+            url = cls._find_flow_content_url(item, "image")
+            layers.append(
+                {
+                    "index": idx,
+                    "name": name,
+                    "mediaId": media_id or None,
+                    "url": url or None,
+                    "raw": item,
+                }
+            )
+        return {"layers": layers, "frontendRpc": "b7qELb"}
+
+    @staticmethod
+    def _find_svg_markup(value: Any) -> str:
+        if isinstance(value, str):
+            stripped = value.strip()
+            if "<svg" in stripped.lower() and "</svg>" in stripped.lower():
+                return stripped
+            return ""
+        if isinstance(value, list):
+            for item in value:
+                found = FlowFrontendMixin._find_svg_markup(item)
+                if found:
+                    return found
+        elif isinstance(value, dict):
+            for item in value.values():
+                found = FlowFrontendMixin._find_svg_markup(item)
+                if found:
+                    return found
+        return ""
+
+    @classmethod
+    def _normalize_frontend_svg_response(
+        cls,
+        payload: Any,
+        *,
+        fetch_mode: bool = False,
+    ) -> Dict[str, Any]:
+        """Normalize NY6MHc (generate SVG) or IeYTke (fetch SVG) response."""
+        svg_text = ""
+        media_id = ""
+        raw_layers: Any = []
+
+        if isinstance(payload, list):
+            if fetch_mode:
+                if len(payload) > 0 and payload[0]:
+                    media_id = str(payload[0]).strip()
+                if len(payload) > 2 and isinstance(payload[2], str):
+                    svg_text = payload[2]
+                if len(payload) > 3 and isinstance(payload[3], list):
+                    raw_layers = payload[3]
+            else:
+                if len(payload) > 0 and isinstance(payload[0], str):
+                    svg_text = payload[0]
+                if len(payload) > 1 and isinstance(payload[1], list):
+                    raw_layers = payload[1]
+                if len(payload) > 7 and payload[7]:
+                    media_id = str(payload[7]).strip()
+
+        if not svg_text:
+            svg_text = cls._find_svg_markup(payload)
+        if not media_id:
+            media_id = cls._find_uuid_value(payload)
+
+        layers: List[Dict[str, Any]] = []
+        for idx, item in enumerate(raw_layers or []):
+            if not isinstance(item, list):
+                continue
+            layers.append(
+                {
+                    "index": idx,
+                    "name": str(item[0] or "") if len(item) > 0 and item[0] is not None else "",
+                    "mimeType": str(item[1] or "") if len(item) > 1 and item[1] is not None else "image/svg+xml",
+                    "mediaId": str(item[3] or "") if len(item) > 3 and item[3] is not None else "",
+                }
+            )
+
+        if not svg_text and not media_id and not layers:
+            raise RuntimeError("Flow frontend SVG RPC returned no SVG content")
+
+        return {
+            "svg": svg_text,
+            "mediaId": media_id or None,
+            "layers": layers,
+            "frontendRpc": "IeYTke" if fetch_mode else "NY6MHc",
+        }
+
+    def _build_frontend_svg_generation_argument(
+        self,
+        *,
+        project_id: str,
+        prompt: str,
+        recaptcha_token: str,
+        aspect_ratio: Optional[str] = None,
+        source_media_id: Optional[str] = None,
+        reference_media_ids: Optional[List[str]] = None,
+    ) -> List[Any]:
+        """Build NY6MHc request argument."""
+        aspect_enum = (
+            self._map_frontend_image_aspect_ratio(aspect_ratio)
+            if aspect_ratio
+            else None
+        )
+        client_context = self._frontend_project_context(project_id, recaptcha_token)
+        formatted_refs: List[List[Any]] = []
+        if source_media_id:
+            formatted_refs.append([str(source_media_id).strip(), None, None, None, 2])
+        for ref_id in reference_media_ids or []:
+            cleaned = str(ref_id or "").strip()
+            if cleaned:
+                formatted_refs.append([cleaned, None, None, None, 1])
+
+        argument: List[Any] = [
+            str(prompt or ""),
+            aspect_enum,
+            None,
+            None,
+            None,
+            client_context,
+        ]
+        if formatted_refs:
+            argument.extend([None, None, None, None, formatted_refs])
+        return argument
 
     def _build_frontend_video_generation_argument(
         self,
@@ -1047,22 +1271,52 @@ class FlowFrontendMixin:
             cookie_storage if str(cookie_storage or "").strip() else cookie_header
         )
         cookie_jar = FlowCookieJar(self.get_updated_flow_cookies(original_cookies))
-        bootstrap_text = await self._load_flow_frontend_bootstrap(
-            page_url,
-            bootstrap_cookie_header,
-            timeout,
-            cookie_jar=cookie_jar,
-        )
-        self._remember_flow_cookies(original_cookies, cookie_jar)
-        bootloader_match = re.search(
-            r"boq_labs-ai-sandbox-frontend_[A-Za-z0-9_.-]+",
-            bootstrap_text,
-        )
-        session_match = re.search(r'"FdrFJe":"(-?[0-9]+)"', bootstrap_text)
-        if not bootloader_match or not session_match:
-            raise RuntimeError("Flow frontend bootstrap metadata is unavailable")
-        bootloader_id = bootloader_match.group(0)
-        frontend_session_id = session_match.group(1)
+        cookie_digest = hashlib.sha256(original_cookies.encode("utf-8")).hexdigest()
+        cache_key = (cookie_digest, resolved_source_path)
+        bootstrap_cache = self._get_bootstrap_cache()
+        now = time.monotonic()
+        cached_entry = bootstrap_cache.get(cache_key)
+        if (
+            cached_entry is not None
+            and (now - float(cached_entry.get("cached_at") or 0.0))
+            < self.BOOTSTRAP_CACHE_TTL_SECONDS
+        ):
+            bootloader_id = cached_entry["bootloader_id"]
+            frontend_session_id = cached_entry["frontend_session_id"]
+            at_token = cached_entry.get("at_token") or ""
+        else:
+            bootstrap_text = await self._load_flow_frontend_bootstrap(
+                page_url,
+                bootstrap_cookie_header,
+                timeout,
+                cookie_jar=cookie_jar,
+            )
+            self._remember_flow_cookies(original_cookies, cookie_jar)
+            bootloader_match = re.search(
+                r"boq_labs-ai-sandbox-frontend_[A-Za-z0-9_.-]+",
+                bootstrap_text,
+            )
+            session_match = re.search(r'"FdrFJe":"(-?[0-9]+)"', bootstrap_text)
+            if not bootloader_match or not session_match:
+                raise RuntimeError("Flow frontend bootstrap metadata is unavailable")
+            bootloader_id = bootloader_match.group(0)
+            frontend_session_id = session_match.group(1)
+            at_token = self._extract_stream_chat_at_token(bootstrap_text) or ""
+            if at_token:
+                if len(bootstrap_cache) >= self.BOOTSTRAP_CACHE_MAX_ENTRIES:
+                    oldest_key = min(
+                        bootstrap_cache,
+                        key=lambda k: float(bootstrap_cache[k].get("cached_at") or 0.0),
+                    )
+                    bootstrap_cache.pop(oldest_key, None)
+                bootstrap_cache[cache_key] = {
+                    "bootloader_id": bootloader_id,
+                    "frontend_session_id": frontend_session_id,
+                    "at_token": at_token,
+                    "cached_at": now,
+                }
+            else:
+                bootstrap_cache.pop(cache_key, None)
         request_counter = random.randint(10_000, 90_000)
         url = (
             "https://flow.google.com/_/AiSandboxAngularFrontend/data/batchexecute"
@@ -1115,41 +1369,52 @@ class FlowFrontendMixin:
             [[[rpc_id, self._compact_json_dumps(argument), None, "generic"]]]
         )
         request_fields = {"f.req": f_request}
-        at_token = self._extract_stream_chat_at_token(bootstrap_text)
         if at_token:
             request_fields["at"] = at_token
         request_body = urlencode(request_fields)
-        response_text = await self._make_text_request(
-            method="POST",
-            url=url,
-            headers=headers,
-            raw_body=request_body,
-            timeout=timeout,
-            apply_default_client_headers=False,
-            return_error_response=True,
-            redact_sensitive_logs=True,
-            cookie_jar=cookie_jar,
-        )
-        xsrf_match = re.search(r'\["xsrf"\s*,\s*"((?:\\.|[^"\\])*)"', response_text)
-        if xsrf_match:
-            request_fields["at"] = json.loads('"' + xsrf_match.group(1) + '"')
+        try:
             response_text = await self._make_text_request(
                 method="POST",
                 url=url,
                 headers=headers,
-                raw_body=urlencode(request_fields),
+                raw_body=request_body,
                 timeout=timeout,
                 apply_default_client_headers=False,
                 return_error_response=True,
                 redact_sensitive_logs=True,
                 cookie_jar=cookie_jar,
             )
+            xsrf_match = re.search(r'\["xsrf"\s*,\s*"((?:\\.|[^"\\])*)"', response_text)
+            if xsrf_match:
+                refreshed_at = json.loads('"' + xsrf_match.group(1) + '"')
+                request_fields["at"] = refreshed_at
+                if cache_key in bootstrap_cache:
+                    bootstrap_cache[cache_key]["at_token"] = refreshed_at
+                refreshed_cookie_header = serialize_cookie_header_for_url(
+                    cookie_jar.export_storage(), url
+                )
+                if refreshed_cookie_header:
+                    headers["Cookie"] = refreshed_cookie_header
+                response_text = await self._make_text_request(
+                    method="POST",
+                    url=url,
+                    headers=headers,
+                    raw_body=urlencode(request_fields),
+                    timeout=timeout,
+                    apply_default_client_headers=False,
+                    return_error_response=True,
+                    redact_sensitive_logs=True,
+                    cookie_jar=cookie_jar,
+                )
 
-        frames = self._parse_batchexecute_frames(response_text)
-        self._raise_batchexecute_error(frames, rpc_id)
-        payload = self._extract_batchexecute_payload(frames, rpc_id)
-        if payload is None:
-            raise RuntimeError(f"Flow frontend RPC returned no payload: rpc={rpc_id}")
+            frames = self._parse_batchexecute_frames(response_text)
+            self._raise_batchexecute_error(frames, rpc_id)
+            payload = self._extract_batchexecute_payload(frames, rpc_id)
+            if payload is None:
+                raise RuntimeError(f"Flow frontend RPC returned no payload: rpc={rpc_id}")
+        except Exception:
+            bootstrap_cache.pop(cache_key, None)
+            raise
         self._remember_flow_cookies(original_cookies, cookie_jar)
         return payload
 

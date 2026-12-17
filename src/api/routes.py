@@ -167,8 +167,23 @@ def _build_gemini_model_resource(model_id: str, description: str) -> Dict[str, A
     """Build a Gemini-compatible model resource payload."""
     resolved = resolve_model_name(model_id, model_config=MODEL_CONFIG)
     video_config = MODEL_CONFIG.get(resolved, {})
-    long_running = model_id in {"Omni 1.1 Flash", "Veo 3.1 - Fast", "Veo 3.1 - Lite", "Veo 3.1 - Quality"} or (
-        video_config.get("type") == "video" and video_config.get("video_type") in {"t2v", "omni"}
+    long_running = model_id in {
+        "Omni 1.1 Flash",
+        "Omni 1.2 Flash",
+        "omni-1.2-flash",
+        "omni-1.2-flash-extend",
+        "Veo 3.1 - Fast",
+        "Veo 3.1 - Lite",
+        "Veo 3.1 - Quality",
+        "veo-3.1-fast",
+        "veo-3.1-lite",
+        "veo-3.1-quality",
+        "veo-3.1-fast-extend",
+        "veo-3.1-quality-extend",
+        "veo-3.1-lite-extend",
+    } or (
+        video_config.get("type") == "video"
+        and video_config.get("video_type") in {"t2v", "omni", "extend"}
         and not video_config.get("upsample")
     )
     return {

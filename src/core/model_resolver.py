@@ -208,10 +208,10 @@ MODEL_SUPPORTED_ASPECTS = {
 
 # 每个基础模型支持的 imageSize（分辨率）列表
 MODEL_SUPPORTED_SIZES = {
-    "nano-banana-3": ["2k", "4k"],
-    "gemini-3.0-pro-image": ["2k", "4k"],
-    "gemini-3.1-flash-image": ["2k", "4k"],
-    "gemini-3.1-flash-lite-image": ["2k", "4k"],
+    "nano-banana-3": ["2k", "4k", "8k"],
+    "gemini-3.0-pro-image": ["2k", "4k", "8k"],
+    "gemini-3.1-flash-image": ["2k", "4k", "8k"],
+    "gemini-3.1-flash-lite-image": ["2k", "4k", "8k"],
     "imagen-4.0-generate-preview": [],  # 不支持放大
 }
 
@@ -223,8 +223,12 @@ IMAGE_SIZE_MAP = {
     "2K": "2k",
     "4k": "4k",
     "4K": "4k",
+    "8k": "8k",
+    "8K": "8k",
     "1080p": "1080p",
     "1080P": "1080p",
+    "360p": "360p",
+    "360P": "360p",
     "": "",
 }
 
@@ -345,9 +349,9 @@ def _decompose_image_model(model: str) -> Optional[Tuple[str, Optional[str], Opt
 
     lower = raw.lower()
 
-    # 1. 检查末尾的分辨率后缀，例如 "-2k", "_2k", " 2k", " 2K", "-4k"
+    # 1. 检查末尾的分辨率后缀，例如 "-2k", "_2k", " 2k", " 2K", "-4k", "-8k"
     detected_size = None
-    for s in ("2k", "4k"):
+    for s in ("2k", "4k", "8k"):
         for sep in ("-", "_", " "):
             pattern = f"{sep}{s}"
             if lower.endswith(pattern):
@@ -710,6 +714,26 @@ VIDEO_BASE_MODELS = {
         "landscape": "veo_3_1_extend",
         "portrait": "veo_3_1_extend_portrait",
     },
+    "veo_3_1_extend_fast": {
+        "landscape": "veo_3_1_extend_fast",
+        "portrait": "veo_3_1_extend_fast_portrait",
+    },
+    "veo_3_1_extend_quality": {
+        "landscape": "veo_3_1_extend_quality",
+        "portrait": "veo_3_1_extend_quality_portrait",
+    },
+    "veo_3_1_extend_lite": {
+        "landscape": "veo_3_1_extend_lite",
+        "portrait": "veo_3_1_extend_lite_portrait",
+    },
+    "omni_1_2_extend": {
+        "landscape": "omni_1_2_extend",
+        "portrait": "omni_1_2_extend_portrait",
+    },
+    "omni_1_2_extend_360p": {
+        "landscape": "omni_1_2_extend_360p",
+        "portrait": "omni_1_2_extend_360p_portrait",
+    },
 }
 
 for _d in range(3, 16):
@@ -722,6 +746,16 @@ for _d in range(3, 16):
         "portrait": f"omni_1_2_360p_{_d}s_portrait",
     }
 
+for _d in range(3, 11):
+    VIDEO_BASE_MODELS[f"omni_1_2_extend_{_d}s"] = {
+        "landscape": f"omni_1_2_extend_{_d}s",
+        "portrait": f"omni_1_2_extend_{_d}s_portrait",
+    }
+    VIDEO_BASE_MODELS[f"omni_1_2_extend_360p_{_d}s"] = {
+        "landscape": f"omni_1_2_extend_360p_{_d}s",
+        "portrait": f"omni_1_2_extend_360p_{_d}s_portrait",
+    }
+
 
 FRIENDLY_VIDEO_ALIASES = {
     # Text to video
@@ -731,14 +765,23 @@ FRIENDLY_VIDEO_ALIASES = {
     "Omni Flash": "omni_1_2",
     "Omni 1.1 Flash": "omni",
     "Omni 1.2 Flash": "omni_1_2",
+    "Omni 1.2 Flash Extend": "omni_1_2_extend",
     "Omni 1.2": "omni_1_2",
     "omni-1.2-flash": "omni_1_2",
+    "omni-1.2-flash-extend": "omni_1_2_extend",
     "omni-1.2": "omni_1_2",
     "omni1.2": "omni_1_2",
     "omni_1.2": "omni_1_2",
+    "omni_1_2": "omni_1_2",
     "Veo 3.1 - Quality": "veo_3_1_t2v",
     "Veo 3.1 - Fast": "veo_3_1_t2v_fast",
     "Veo 3.1 - Lite": "veo_3_1_t2v_lite",
+    "veo-3.1-quality": "veo_3_1_t2v",
+    "veo-3.1-fast": "veo_3_1_t2v_fast",
+    "veo-3.1-lite": "veo_3_1_t2v_lite",
+    "veo-3.1-fast-extend": "veo_3_1_extend_fast",
+    "veo-3.1-quality-extend": "veo_3_1_extend_quality",
+    "veo-3.1-lite-extend": "veo_3_1_extend_lite",
     "veo-ultra": "veo_3_1_t2v_fast_ultra",
     "veo-relaxed": "veo_3_1_t2v_fast_ultra_relaxed",
     # Image to video / first-last-frame video
@@ -759,7 +802,13 @@ for _d in range(3, 16):
     FRIENDLY_VIDEO_ALIASES[f"omni-1.2-flash-{_d}s"] = f"omni_1_2_{_d}s"
     FRIENDLY_VIDEO_ALIASES[f"omni-1.2-{_d}s"] = f"omni_1_2_{_d}s"
     FRIENDLY_VIDEO_ALIASES[f"omni-1.2-flash-360p-{_d}s"] = f"omni_1_2_360p_{_d}s"
+    FRIENDLY_VIDEO_ALIASES[f"omni-1.2-flash-{_d}s-360p"] = f"omni_1_2_360p_{_d}s"
     FRIENDLY_VIDEO_ALIASES[f"omni-1.2-360p-{_d}s"] = f"omni_1_2_360p_{_d}s"
+
+for _d in range(3, 11):
+    FRIENDLY_VIDEO_ALIASES[f"omni-1.2-flash-extend-{_d}s"] = f"omni_1_2_extend_{_d}s"
+    FRIENDLY_VIDEO_ALIASES[f"omni-1.2-flash-extend-{_d}s-360p"] = f"omni_1_2_extend_360p_{_d}s"
+    FRIENDLY_VIDEO_ALIASES[f"omni-1.2-flash-extend-360p-{_d}s"] = f"omni_1_2_extend_360p_{_d}s"
 
 VIDEO_ALIAS_DISPLAY_NAMES = {
     "veo": "Veo 3.1 Quality T2V",
@@ -768,11 +817,19 @@ VIDEO_ALIAS_DISPLAY_NAMES = {
     "Omni Flash": "Omni 1.2 Flash",
     "Omni 1.1 Flash": "Omni 1.1 Flash",
     "Omni 1.2 Flash": "Omni 1.2 Flash",
+    "Omni 1.2 Flash Extend": "Omni 1.2 Flash Extend",
     "omni-1.2-flash": "Omni 1.2 Flash",
+    "omni-1.2-flash-extend": "Omni 1.2 Flash Extend",
     "omni-1.2": "Omni 1.2 Flash",
     "Veo 3.1 - Quality": "Veo 3.1 - Quality",
     "Veo 3.1 - Fast": "Veo 3.1 - Fast",
     "Veo 3.1 - Lite": "Veo 3.1 - Lite",
+    "veo-3.1-quality": "Veo 3.1 Quality",
+    "veo-3.1-fast": "Veo 3.1 Fast",
+    "veo-3.1-lite": "Veo 3.1 Lite",
+    "veo-3.1-fast-extend": "Veo 3.1 Fast Extend",
+    "veo-3.1-quality-extend": "Veo 3.1 Quality Extend",
+    "veo-3.1-lite-extend": "Veo 3.1 Lite Extend",
     "veo-ultra": "Veo 3.1 Fast Ultra T2V",
     "veo-relaxed": "Veo 3.1 Fast Ultra Relaxed T2V",
     "veo-i2v": "Veo 3.1 I2V",
@@ -1271,13 +1328,15 @@ def _resolve_friendly_video_alias(model: str, request=None, images: Any = None) 
     if isinstance(images, (list, tuple)):
         image_count = max(image_count, len(images))
 
-    if model in ("Omni 1.2 Flash", "Omni 1.2", "omni-1.2-flash", "omni-1.2", "omni1.2", "omni_1_2"):
+    if model in ("Omni 1.2 Flash", "Omni 1.2", "omni-1.2-flash", "omni-1.2", "omni1.2", "omni_1.2", "omni_1_2"):
         base = "omni_1_2_360p" if image_size == "360p" else "omni_1_2"
+    elif model in ("omni-1.2-flash-extend", "Omni 1.2 Flash Extend"):
+        base = "omni_1_2_extend_360p" if image_size == "360p" else "omni_1_2_extend"
     elif model in ("Omni Flash", "omni"):
         base = "omni_1_2_360p" if image_size == "360p" else "omni_1_2"
     elif model == "Omni 1.1 Flash":
         base = "omni"
-    elif model == "Veo 3.1 - Fast":
+    elif model in ("Veo 3.1 - Fast", "veo-3.1-fast"):
         base = "veo_3_1_t2v_fast"
         if image_count == 1:
             base = "veo_3_1_i2v_s_fast_fl"
@@ -1285,13 +1344,13 @@ def _resolve_friendly_video_alias(model: str, request=None, images: Any = None) 
             base = "veo_3_1_i2v_s_fast_fl"
         elif image_count >= 3:
             base = "veo_3_1_r2v_fast"
-    elif model == "Veo 3.1 - Lite":
+    elif model in ("Veo 3.1 - Lite", "veo-3.1-lite"):
         base = "veo_3_1_t2v_lite"
         if image_count == 1:
             base = "veo_3_1_i2v_lite"
         elif image_count >= 2:
             base = "veo_3_1_interpolation_lite"
-    elif model == "Veo 3.1 - Quality":
+    elif model in ("Veo 3.1 - Quality", "veo-3.1-quality"):
         base = "veo_3_1_t2v"
         if image_count >= 1:
             base = "veo_3_1_i2v_s"
@@ -1299,7 +1358,13 @@ def _resolve_friendly_video_alias(model: str, request=None, images: Any = None) 
         base = FRIENDLY_VIDEO_ALIASES.get(model)
 
     candidate = base
-    if "omni_1_2" in candidate:
+    if "omni_1_2_extend" in candidate:
+        dur = duration_seconds if duration_seconds is not None else 8
+        if 3 <= dur <= 10:
+            duration_candidate = f"{candidate}_{dur}s"
+            if duration_candidate in VIDEO_BASE_MODELS:
+                candidate = duration_candidate
+    elif "omni_1_2" in candidate:
         dur = duration_seconds if duration_seconds is not None else (
             15 if "15s" in model else (8 if "8s" in model else 8)
         )
@@ -1492,10 +1557,19 @@ def get_base_model_aliases() -> Dict[str, str]:
 
 
 def get_friendly_model_aliases() -> Dict[str, str]:
-    """Return the compact public model list that client apps should display."""
+    """Return the 15 canonical official Flow models for /v1/models and /v1beta/models.
+
+    Legacy friendly names (e.g. "Nano Banana 3", "Veo 3.1 - Fast", "Omni 1.2 Flash")
+    remain fully supported via resolve_model_name() for backward compatibility.
+    """
     aliases: Dict[str, str] = {}
 
-    for alias in ("Nano Banana 3", "Nano Banana Pro", "Nano Banana 2.1", "Nano Banana 2 Lite", "Nano Banana 2", "Imagen 4"):
+    for alias in (
+        "nano-banana-3",
+        "gemini-3.1-flash-image",
+        "gemini-3.1-flash-lite-image",
+        "gemini-3.0-pro-image",
+    ):
         base = IMAGE_BASE_MODELS[alias]
         aspects = MODEL_SUPPORTED_ASPECTS.get(base, [])
         sizes = MODEL_SUPPORTED_SIZES.get(base, [])
@@ -1505,20 +1579,37 @@ def get_friendly_model_aliases() -> Dict[str, str]:
             desc_parts.append(f"sizes: {', '.join(sizes)}")
         aliases[alias] = f"Image generation - {'; '.join(desc_parts)}"
 
-    for alias in ("Omni 1.2 Flash", "omni-1.2-flash", "Omni 1.1 Flash", "Veo 3.1 - Lite", "Veo 3.1 - Fast", "Veo 3.1 - Quality"):
-        base = FRIENDLY_VIDEO_ALIASES[alias]
-        display_name = VIDEO_ALIAS_DISPLAY_NAMES.get(alias, alias)
-        if "1.2" in alias:
-            parameter_hint = "use generationConfig for aspectRatio, durationSeconds (3-15s), and resolution (720p/360p); supports 0-10 images"
-        elif alias == "Omni 1.1 Flash":
-            parameter_hint = "use generationConfig for aspectRatio and durationSeconds (4/6/8/10); 1/2/3+ images select first/last/reference modes"
-        elif alias == "Veo 3.1 - Quality":
-            parameter_hint = "use generationConfig for aspectRatio and imageSize (1080p/4k); durationSeconds is ignored"
-        else:
-            parameter_hint = "use generationConfig for aspectRatio; durationSeconds and imageSize are ignored"
-        aliases[alias] = (
-            f"Video generation - {display_name}; base: {base}; "
-            f"{parameter_hint}"
-        )
+    aliases["gemini-flow-svg"] = "Flow Layered SVG - layered SVG generation via /v1/flow/images/svg (NY6MHc/IeYTke)"
+    aliases["gemini-flow-layers"] = "Flow Image to Layers - decompose image layers via /v1/flow/images/decompose-layers (b7qELb)"
+    aliases["gemini-flow-segments"] = "Flow Object Segmentation - segment image objects via /v1/flow/images/segments (CsdYNb)"
 
+    canonical_videos = {
+        "omni-1.2-flash": (
+            "Video generation - Omni 1.2 Flash; supports aspectRatio (16:9/9:16), "
+            "durationSeconds (3-15), imageSize (720p/360p), and 0-10 images"
+        ),
+        "omni-1.2-flash-extend": (
+            "Video generation - Omni 1.2 Flash Extend; supports aspectRatio (16:9/9:16), "
+            "durationSeconds (3-10), and imageSize (720p/360p)"
+        ),
+        "veo-3.1-fast": (
+            "Video generation - Veo 3.1 Fast; supports aspectRatio (16:9/9:16), I2V and R2V"
+        ),
+        "veo-3.1-quality": (
+            "Video generation - Veo 3.1 Quality; supports aspectRatio (16:9/9:16), I2V, and imageSize (1080p/4k)"
+        ),
+        "veo-3.1-lite": (
+            "Video generation - Veo 3.1 Lite; supports aspectRatio (16:9/9:16) and I2V"
+        ),
+        "veo-3.1-fast-extend": (
+            "Video generation - Veo 3.1 Fast Extend; supports aspectRatio (16:9/9:16)"
+        ),
+        "veo-3.1-quality-extend": (
+            "Video generation - Veo 3.1 Quality Extend; supports aspectRatio (16:9/9:16)"
+        ),
+        "veo-3.1-lite-extend": (
+            "Video generation - Veo 3.1 Lite Extend; supports aspectRatio (16:9/9:16)"
+        ),
+    }
+    aliases.update(canonical_videos)
     return aliases

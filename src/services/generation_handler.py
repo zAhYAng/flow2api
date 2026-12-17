@@ -644,10 +644,68 @@ for _duration in range(3, 16):
 
         MODEL_CONFIG[f"omni_1_2_360p_{_duration}s{_suffix}"] = _cfg_360p
         MODEL_CONFIG[f"omni-1.2-flash-360p-{_duration}s-{_aspect_name}"] = _cfg_360p
+        MODEL_CONFIG[f"omni-1.2-flash-{_duration}s-{_aspect_name}-360p"] = _cfg_360p
         if _aspect_name == "landscape":
             MODEL_CONFIG[f"omni_1_2_360p_{_duration}s"] = _cfg_360p
             MODEL_CONFIG[f"omni-1.2-flash-360p-{_duration}s"] = _cfg_360p
+            MODEL_CONFIG[f"omni-1.2-flash-{_duration}s-360p"] = _cfg_360p
             MODEL_CONFIG[f"omni-1.2-360p-{_duration}s"] = _cfg_360p
+
+# Omni 1.2 Extend (3-10s, 720p & 360p)
+for _duration in range(3, 11):
+    for _aspect_name, _aspect_enum in (
+        ("landscape", "VIDEO_ASPECT_RATIO_LANDSCAPE"),
+        ("portrait", "VIDEO_ASPECT_RATIO_PORTRAIT"),
+    ):
+        _suffix = "_portrait" if _aspect_name == "portrait" else ""
+        for _res_slug, _key_suffix, _res_label in (("", "", "720p"), ("_360p", "_360p", "360p")):
+            _ext_cfg = {
+                "type": "video",
+                "video_type": "extend",
+                "model_key": f"macaron_cookie_extend_{_duration}s{_key_suffix}",
+                "aspect_ratio": _aspect_enum,
+                "supports_images": False,
+                "requires_video_id": True,
+                "reference_duration": _duration,
+                "resolution": _res_label,
+                "use_v2_model_config": True,
+                "allow_tier_upgrade": False,
+            }
+            MODEL_CONFIG[f"omni_1_2_extend{_res_slug}_{_duration}s{_suffix}"] = _ext_cfg
+            _dash_res = "-360p" if _res_slug else ""
+            MODEL_CONFIG[f"omni-1.2-flash-extend-{_duration}s-{_aspect_name}{_dash_res}"] = _ext_cfg
+            if _aspect_name == "landscape":
+                MODEL_CONFIG[f"omni-1.2-flash-extend-{_duration}s{_dash_res}"] = _ext_cfg
+
+MODEL_CONFIG["omni_1_2_extend"] = MODEL_CONFIG["omni_1_2_extend_8s"]
+MODEL_CONFIG["omni_1_2_extend_portrait"] = MODEL_CONFIG["omni_1_2_extend_8s_portrait"]
+MODEL_CONFIG["omni_1_2_extend_360p"] = MODEL_CONFIG["omni_1_2_extend_360p_8s"]
+MODEL_CONFIG["omni_1_2_extend_360p_portrait"] = MODEL_CONFIG["omni_1_2_extend_360p_8s_portrait"]
+MODEL_CONFIG["omni-1.2-flash-extend"] = MODEL_CONFIG["omni_1_2_extend_8s"]
+
+# Veo 3.1 Extend canonical family variants (fast / quality / lite)
+for _family, _land_key, _port_key in (
+    ("fast", "veo_3_1_extend_fast_landscape_ultra_relaxed", "veo_3_1_extend_fast_portrait_ultra_relaxed"),
+    ("quality", "veo_3_1_extend_landscape", "veo_3_1_extend_portrait"),
+    ("lite", "veo_3_1_extend_lite_landscape", "veo_3_1_extend_lite_portrait"),
+):
+    MODEL_CONFIG[f"veo_3_1_extend_{_family}"] = {
+        "type": "video",
+        "video_type": "extend",
+        "model_key": _land_key,
+        "aspect_ratio": "VIDEO_ASPECT_RATIO_LANDSCAPE",
+        "supports_images": False,
+        "requires_video_id": True,
+    }
+    MODEL_CONFIG[f"veo_3_1_extend_{_family}_portrait"] = {
+        "type": "video",
+        "video_type": "extend",
+        "model_key": _port_key,
+        "aspect_ratio": "VIDEO_ASPECT_RATIO_PORTRAIT",
+        "supports_images": False,
+        "requires_video_id": True,
+    }
+    MODEL_CONFIG[f"veo-3.1-{_family}-extend"] = MODEL_CONFIG[f"veo_3_1_extend_{_family}"]
 
 # Omni 1.2 默认别名
 MODEL_CONFIG["omni-1.2-flash"] = MODEL_CONFIG["omni_1_2"]
@@ -683,6 +741,12 @@ for _base_prefix, _upstream_model in (
             "aspect_ratio": _aspect_enum,
             "upsample": "UPSAMPLE_IMAGE_RESOLUTION_4K",
         }
+        MODEL_CONFIG[f"{_base_key}-8k"] = {
+            "type": "image",
+            "model_name": _upstream_model,
+            "aspect_ratio": _aspect_enum,
+            "upsample": "UPSAMPLE_IMAGE_RESOLUTION_E",
+        }
 
 # Nano Banana 3 (BELUGA_THINKING_MED / paper_volcano，支持原生 1K/2K + 14 种比例 + 思考等级)
 for _aspect_slug, _aspect_enum in _IMAGE_ASPECT_ENUM_MAP.items():
@@ -709,6 +773,14 @@ for _aspect_slug, _aspect_enum in _IMAGE_ASPECT_ENUM_MAP.items():
         "thinking_level": "med",
         "native_image_resolution": "2k",
         "upsample": "UPSAMPLE_IMAGE_RESOLUTION_4K",
+    }
+    MODEL_CONFIG[f"{_base_key}-8k"] = {
+        "type": "image",
+        "model_name": "BELUGA_THINKING_MED",
+        "aspect_ratio": _aspect_enum,
+        "thinking_level": "med",
+        "native_image_resolution": "2k",
+        "upsample": "UPSAMPLE_IMAGE_RESOLUTION_E",
     }
 
 # Nano Banana 3 思考等级图片模型 (low/med/high)
@@ -738,6 +810,14 @@ for _lvl in ("low", "med", "high"):
             "native_image_resolution": "2k",
             "upsample": "UPSAMPLE_IMAGE_RESOLUTION_4K",
         }
+        MODEL_CONFIG[f"{_key}-8k"] = {
+            "type": "image",
+            "model_name": "BELUGA_THINKING_MED",
+            "aspect_ratio": _aspect_enum,
+            "thinking_level": _lvl,
+            "native_image_resolution": "2k",
+            "upsample": "UPSAMPLE_IMAGE_RESOLUTION_E",
+        }
 
 # Nano Banana 2.1 思考等级图片模型 (Thinking Level)
 for _lvl in ("low", "med", "high", "minimal"):
@@ -763,6 +843,18 @@ for _lvl in ("low", "med", "high", "minimal"):
             "upsample": "UPSAMPLE_IMAGE_RESOLUTION_4K",
             "thinking_level": _lvl,
         }
+        MODEL_CONFIG[f"{_key}-8k"] = {
+            "type": "image",
+            "model_name": "BELUGA",
+            "aspect_ratio": _aspect_enum,
+            "upsample": "UPSAMPLE_IMAGE_RESOLUTION_E",
+            "thinking_level": _lvl,
+        }
+
+# Flow 编辑器工具模型标识（供 /v1/flow/images/* 与 /v1/models 识别）
+MODEL_CONFIG["gemini-flow-svg"] = {"type": "svg", "model_name": "FLOW_SVG"}
+MODEL_CONFIG["gemini-flow-layers"] = {"type": "layers", "model_name": "FLOW_LAYERS"}
+MODEL_CONFIG["gemini-flow-segments"] = {"type": "segments", "model_name": "FLOW_SEGMENTS"}
 
 
 def _estimate_video_credit_cost_for_log(model: str, model_config: Dict[str, Any]) -> int:
@@ -2987,7 +3079,10 @@ class GenerationHandler:
                 upsample_resolution = None
             if upsample_resolution and media_id:
                 upsample_started_at = time.time()
-                resolution_name = "4K" if "4K" in upsample_resolution else "2K"
+                upper_upsample = str(upsample_resolution).upper()
+                is_8k = "8K" in upper_upsample or upper_upsample.endswith("_E")
+                is_4k = "4K" in upper_upsample
+                resolution_name = "8K" if is_8k else ("4K" if is_4k else "2K")
                 await self._update_request_log_progress(request_log_state, token_id=token.id, status_text=f"upsampling_{resolution_name.lower()}", progress=82)
 
                 # 读取超分配置
@@ -2995,11 +3090,14 @@ class GenerationHandler:
                 auto_upscale = getattr(gen_cfg, "auto_upscale_enabled", True) if gen_cfg else True
                 engine = getattr(gen_cfg, "upscale_engine", "lanczos3") if gen_cfg else "lanczos3"
 
-                is_4k = "4K" in upsample_resolution
                 is_ultra = (normalized_tier == PAYGATE_TIER_TWO)
                 is_pro = (normalized_tier == PAYGATE_TIER_ONE)
 
-                # 4K/2K 分级执行策略：
+                # 8K/4K/2K 分级执行策略：
+                # 0. 8K 请求:
+                #    - Ultra 账号 -> 调用原生 8K (LcEY2c, 不软超分)
+                #    - Pro 账号   -> 调用原生 2K 底图 -> 本地软超分 4x 至 8K
+                #    - Free 账号  -> 本地软超分 4x
                 # 1. 4K 请求:
                 #    - Ultra 账号 -> 调用原生 4K (不软超分)
                 #    - Pro 账号   -> 调用原生 2K 底图 -> 本地 Lanczos3 软超分 2x 至 4K
@@ -3012,7 +3110,23 @@ class GenerationHandler:
                 need_local_super_res = False
                 super_res_scale = 2.0
 
-                if is_4k:
+                if is_8k:
+                    if is_ultra:
+                        upstream_target_resolution = "UPSAMPLE_IMAGE_RESOLUTION_E"
+                        need_local_super_res = False
+                    elif is_pro and can_native_2k:
+                        upstream_target_resolution = None
+                        need_local_super_res = True
+                        super_res_scale = 4.0
+                    elif is_pro:
+                        upstream_target_resolution = "UPSAMPLE_IMAGE_RESOLUTION_2K"
+                        need_local_super_res = True
+                        super_res_scale = 4.0
+                    else:
+                        upstream_target_resolution = None
+                        need_local_super_res = True
+                        super_res_scale = 4.0
+                elif is_4k:
                     if is_ultra:
                         upstream_target_resolution = "UPSAMPLE_IMAGE_RESOLUTION_4K"
                         need_local_super_res = False
@@ -3040,7 +3154,15 @@ class GenerationHandler:
                 encoded_image = None
 
                 if upstream_target_resolution:
-                    action_label = "4K 原生放大" if upstream_target_resolution == "UPSAMPLE_IMAGE_RESOLUTION_4K" else "2K 原生放大"
+                    action_label = (
+                        "8K 原生放大"
+                        if upstream_target_resolution == "UPSAMPLE_IMAGE_RESOLUTION_E"
+                        else (
+                            "4K 原生放大"
+                            if upstream_target_resolution == "UPSAMPLE_IMAGE_RESOLUTION_4K"
+                            else "2K 原生放大"
+                        )
+                    )
                     if stream:
                         yield self._create_stream_chunk(f"正在进行 Google Flow {action_label}...\n")
 

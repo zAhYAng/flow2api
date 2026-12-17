@@ -21,7 +21,7 @@ from .services.token_manager import TokenManager
 from .services.load_balancer import LoadBalancer
 from .services.concurrency_manager import ConcurrencyManager
 from .services.generation_handler import GenerationHandler
-from .api import routes, admin
+from .api import routes, admin, flow_tools_routes
 
 
 _LOCAL_NO_PROXY_HOSTS = ("127.0.0.1", "localhost", "::1")
@@ -300,6 +300,7 @@ app.add_middleware(
 
 # Include routers
 app.include_router(routes.router)
+app.include_router(flow_tools_routes.router)
 app.include_router(admin.router)
 
 # Static files - serve tmp directory for cached files
