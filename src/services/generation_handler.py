@@ -2933,6 +2933,12 @@ class GenerationHandler:
         if any(marker in error_text for marker in non_token_fault_markers):
             return False
 
+        if (
+            "failed to download signed flow" in error_text
+            and "redirected to google login" not in error_text
+        ):
+            return False
+
         if "没有可用的token进行" in error_text:
             return False
 
@@ -3244,10 +3250,13 @@ class GenerationHandler:
                         )
                         if stream:
                             yield self._create_stream_chunk(f"缓存 {resolution_name} 图片中...\n")
-                        if str(encoded_image).startswith("http://") or str(encoded_image).startswith("https://"):
-                            dl_name = await self.file_cache.download_and_cache(encoded_image, "image")
+                        encoded_str = str(encoded_image)
+                        if encoded_str.startswith("http://") or encoded_str.startswith("https://"):
+                            dl_name = await self.file_cache.download_and_cache(encoded_str, "image")
                             raw_bytes = (self.file_cache.cache_dir / dl_name).read_bytes()
                             encoded_image = base64.b64encode(raw_bytes).decode("ascii")
+                        elif encoded_str.startswith("data:") and ";base64," in encoded_str:
+                            encoded_image = encoded_str.split(";base64,", 1)[1]
                         cached_filename = await self.file_cache.cache_base64_image(encoded_image, resolution_name)
                         local_url = f"{self._get_base_url(response_state)}/tmp/{cached_filename}"
                         response_state["url"] = local_url
@@ -3270,12 +3279,18 @@ class GenerationHandler:
                         return
                     except Exception as e:
                         debug_logger.log_error(f"Failed to cache {resolution_name} image: {str(e)}")
-                        response_state["url"] = image_url
+                        encoded_str = str(encoded_image or "")
+                        if encoded_str.startswith("data:image/"):
+                            base64_url = encoded_str
+                        elif encoded_str.startswith(("http://", "https://")):
+                            base64_url = image_url if self.flow_client._is_signed_lh3_image_url(encoded_str) else encoded_str
+                        else:
+                            base64_url = f"data:image/jpeg;base64,{encoded_str}"
+                        response_state["url"] = base64_url
                         response_state["generated_assets"]["upscaled_image"]["local_url"] = None
-                        response_state["generated_assets"]["upscaled_image"]["url"] = image_url
+                        response_state["generated_assets"]["upscaled_image"]["url"] = base64_url
                         response_state["generated_assets"]["upscaled_image"]["delivery_mode"] = "inline_base64_fallback"
                         self._mark_generation_succeeded(generation_result)
-                        base64_url = f"data:image/jpeg;base64,{encoded_image}"
                         if stream:
                             cache_error = self._normalize_error_message(e, max_length=120)
                             yield self._create_stream_chunk(f"⚠️ 缓存失败: {cache_error}，返回内联图片...\n")

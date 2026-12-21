@@ -833,18 +833,14 @@ class CurrentFlowClientMixin:
                 media_url = self._find_media_url(payload)
 
             if media_url and self._is_signed_lh3_image_url(media_url):
-                try:
-                    inlined = await self._download_signed_flow_image_base64(
-                        media_url,
-                        google_cookies=google_cookies,
-                        token_id=token_id,
-                    )
-                    if inlined:
-                        return inlined
-                except Exception as error:
-                    debug_logger.log_warning(
-                        f"[UPSAMPLE] Failed to download signed Flow image: {error}"
-                    )
+                inlined = await self._download_signed_flow_image_base64(
+                    media_url,
+                    google_cookies=google_cookies,
+                    token_id=token_id,
+                )
+                if inlined:
+                    return inlined
+                raise RuntimeError("Failed to download signed Flow upsampled image")
             return media_url or self._find_encoded_media(payload)
         finally:
             await self._notify_browser_captcha_request_finished(browser_id)

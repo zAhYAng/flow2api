@@ -1,5 +1,6 @@
 """Current flow.google.com frontend RPC transport and response adapters."""
 
+import asyncio
 import base64
 import hashlib
 import json
@@ -23,6 +24,10 @@ from .flow_cookies import FlowCookieJar
 
 FLOW_SIGNED_IMAGE_URL_PREFIX = "https://lh3.googleusercontent.com/"
 _LH3_SIZE_SUFFIX_RE = re.compile(r"=[a-z][^/=]*$", re.IGNORECASE)
+SIGNED_IMAGE_DOWNLOAD_MAX_ATTEMPTS = 3
+SIGNED_IMAGE_REDIRECT_TIMEOUT = 25
+SIGNED_IMAGE_FULL_SIZE_TIMEOUT = 45
+SIGNED_IMAGE_RETRY_BASE_DELAY = 0.8
 
 
 class FlowFrontendMixin:
@@ -458,7 +463,9 @@ class FlowFrontendMixin:
         proxy_url = None
         proxy_manager = getattr(self, "proxy_manager", None)
         if proxy_manager:
-            if hasattr(proxy_manager, "get_request_proxy_url"):
+            if hasattr(proxy_manager, "get_media_proxy_url"):
+                proxy_url = await proxy_manager.get_media_proxy_url()
+            elif hasattr(proxy_manager, "get_request_proxy_url"):
                 proxy_url = await proxy_manager.get_request_proxy_url()
             elif hasattr(proxy_manager, "get_proxy_url"):
                 proxy_url = await proxy_manager.get_proxy_url()
@@ -470,6 +477,35 @@ class FlowFrontendMixin:
         if isinstance(fingerprint, dict) and "proxy_url" in fingerprint:
             proxy_url = str(fingerprint.get("proxy_url") or "").strip() or None
         return proxy_url
+
+    async def _download_signed_flow_image_with_retries(
+        self,
+        url: str,
+        cookie_storage: str,
+        proxy_url: Optional[str] = None,
+        max_attempts: int = SIGNED_IMAGE_DOWNLOAD_MAX_ATTEMPTS,
+    ) -> tuple[bytes, str]:
+        """Fetch a signed lh3 image using a fresh TLS session per retry attempt."""
+        attempts = max(1, int(max_attempts))
+        last_error: Optional[Exception] = None
+        for attempt in range(1, attempts + 1):
+            try:
+                async with AsyncSession(
+                    impersonate="chrome", trust_env=False
+                ) as session:
+                    return await self._fetch_signed_flow_image(
+                        session, url, cookie_storage, proxy_url=proxy_url
+                    )
+            except Exception as error:
+                last_error = error
+                debug_logger.log_warning(
+                    f"[IMAGE] Signed Flow image download attempt {attempt}/{attempts} failed: {error}"
+                )
+                if attempt < attempts:
+                    await asyncio.sleep(SIGNED_IMAGE_RETRY_BASE_DELAY * attempt)
+        raise RuntimeError(
+            f"Failed to download signed Flow image after {attempts} attempts: {last_error}"
+        ) from last_error
 
     async def _inline_signed_frontend_images(
         self,
@@ -484,7 +520,7 @@ class FlowFrontendMixin:
         the account's Google cookies and only serves a 512px preview. Follow the
         redirect with the session, request the original size (=s0) and replace
         fifeUrl with a data: URI so downstream delivery/caching works without cookies.
-        Links that cannot be fetched are left untouched.
+        Never leak an unauthenticated private /asb/ link as a successful response.
         """
         media_list = result.get("media") if isinstance(result, dict) else None
         targets = []
@@ -504,24 +540,19 @@ class FlowFrontendMixin:
         )
         cookie_storage = self.get_updated_flow_cookies(cookie_storage) or cookie_storage
         if not cookie_storage:
-            return result
+            raise RuntimeError(
+                "Flow signed image download requires Google session cookies"
+            )
 
         proxy_url = await self._resolve_signed_image_proxy_url()
-        async with AsyncSession(impersonate="chrome") as session:
-            for generated, url in targets:
-                try:
-                    content, content_type = await self._fetch_signed_flow_image(
-                        session, url, cookie_storage, proxy_url=proxy_url
-                    )
-                except Exception as error:
-                    debug_logger.log_warning(
-                        f"[IMAGE] Failed to download signed Flow image: {error}"
-                    )
-                    continue
-                generated["fifeUrl"] = (
-                    f"data:{content_type};base64,"
-                    + base64.b64encode(content).decode("ascii")
-                )
+        for generated, url in targets:
+            content, content_type = await self._download_signed_flow_image_with_retries(
+                url, cookie_storage, proxy_url=proxy_url
+            )
+            generated["fifeUrl"] = (
+                f"data:{content_type};base64,"
+                + base64.b64encode(content).decode("ascii")
+            )
         return result
 
     async def _download_signed_flow_image_base64(
@@ -537,12 +568,13 @@ class FlowFrontendMixin:
         )
         cookie_storage = self.get_updated_flow_cookies(cookie_storage) or cookie_storage
         if not cookie_storage:
-            return None
-        proxy_url = await self._resolve_signed_image_proxy_url()
-        async with AsyncSession(impersonate="chrome") as session:
-            content, _ = await self._fetch_signed_flow_image(
-                session, url, cookie_storage, proxy_url=proxy_url
+            raise RuntimeError(
+                "Flow signed image download requires Google session cookies"
             )
+        proxy_url = await self._resolve_signed_image_proxy_url()
+        content, _ = await self._download_signed_flow_image_with_retries(
+            url, cookie_storage, proxy_url=proxy_url
+        )
         return base64.b64encode(content).decode("ascii")
 
     @staticmethod
@@ -554,7 +586,7 @@ class FlowFrontendMixin:
     ) -> tuple[bytes, str]:
         def headers_for(target: str) -> Dict[str, str]:
             headers = {
-                "Accept": "image/avif,image/webp,image/png,image/*,*/*;q=0.8",
+                "Accept": "image/png,image/jpeg,image/webp,image/*;q=0.8",
                 "Referer": "https://flow.google.com/",
             }
             cookie_header = serialize_cookie_header_for_url(cookie_storage, target)
@@ -566,40 +598,71 @@ class FlowFrontendMixin:
         if proxy_url:
             extra_kwargs["proxy"] = proxy_url
 
-        current = url
-        response = None
-        for _ in range(6):
-            response = await session.get(
-                current,
-                headers=headers_for(current),
-                allow_redirects=False,
-                timeout=90,
-                **extra_kwargs,
-            )
-            location = response.headers.get("location")
-            if response.status_code in (301, 302, 303, 307, 308) and location:
-                current = urljoin(current, location)
-                continue
-            break
+        async def _get_following_redirects(
+            start_url: str, req_timeout: int
+        ) -> tuple[Any, str]:
+            current_url = start_url
+            resp = None
+            for _ in range(6):
+                target_host = (urlparse(current_url).hostname or "").lower()
+                if target_host == "accounts.google.com":
+                    raise RuntimeError(
+                        "Signed image link redirected to Google login"
+                    )
+                resp = await session.get(
+                    current_url,
+                    headers=headers_for(current_url),
+                    allow_redirects=False,
+                    timeout=req_timeout,
+                    **extra_kwargs,
+                )
+                location = resp.headers.get("location")
+                if resp.status_code in (301, 302, 303, 307, 308) and location:
+                    current_url = urljoin(current_url, location)
+                    continue
+                break
+            return resp, current_url
+
+        def _is_valid_image_response(resp: Any) -> bool:
+            if resp is None or resp.status_code != 200 or not resp.content:
+                return False
+            ct = (resp.headers.get("content-type") or "").split(";")[0].strip().lower()
+            return (not ct) or ct.startswith("image/") or ct == "application/octet-stream"
+
+        response, current = await _get_following_redirects(
+            url, SIGNED_IMAGE_REDIRECT_TIMEOUT
+        )
         if response is None or response.status_code != 200 or not response.content:
             raise RuntimeError(
                 f"HTTP {getattr(response, 'status_code', None)} for signed image link"
+            )
+        if not _is_valid_image_response(response):
+            bad_ct = (response.headers.get("content-type") or "").split(";")[0].strip()
+            raise RuntimeError(
+                f"Non-image content-type {bad_ct!r} for signed image link"
             )
 
         best = response
         full_size_url = _LH3_SIZE_SUFFIX_RE.sub("", current) + "=s0"
         if full_size_url != current:
-            full = await session.get(
-                full_size_url,
-                headers=headers_for(full_size_url),
-                timeout=90,
-                **extra_kwargs,
-            )
-            if full.status_code == 200 and len(full.content or b"") > len(best.content):
-                best = full
-        content_type = (
-            (best.headers.get("content-type") or "image/png").split(";")[0].strip()
-        )
+            for full_try in range(2):
+                try:
+                    full, _ = await _get_following_redirects(
+                        full_size_url, SIGNED_IMAGE_FULL_SIZE_TIMEOUT
+                    )
+                    if _is_valid_image_response(full):
+                        if len(full.content or b"") >= len(best.content):
+                            best = full
+                        break
+                except Exception as full_err:
+                    debug_logger.log_warning(
+                        f"[IMAGE] Signed =s0 fetch try {full_try + 1}/2 failed: {full_err}"
+                    )
+                if full_try == 0:
+                    await asyncio.sleep(0.4)
+
+        raw_ct = (best.headers.get("content-type") or "").split(";")[0].strip().lower()
+        content_type = raw_ct if raw_ct.startswith("image/") else "image/png"
         return best.content, content_type
 
     @staticmethod

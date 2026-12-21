@@ -75,7 +75,10 @@ class _Session:
 
     async def get(self, url, headers=None, **kwargs):
         self.requests.append((url, headers or {}))
-        return self.responses[url]
+        outcome = self.responses[url]
+        if isinstance(outcome, BaseException):
+            raise outcome
+        return outcome
 
 
 class SignedImageUrlTests(unittest.IsolatedAsyncioTestCase):
@@ -122,17 +125,123 @@ class SignedImageUrlTests(unittest.IsolatedAsyncioTestCase):
         )
         self.assertTrue(all("Cookie" in headers for _, headers in session.requests))
 
-    async def test_failed_download_keeps_original_link(self):
+    async def test_transient_failure_retries_with_fresh_session_and_succeeds(self):
+        original = b"recovered-2k-image" * 5
+        failing_session = _Session({SIGNED_URL: RuntimeError("curl: (28) Operation timed out")})
+        working_session = _Session(
+            {
+                SIGNED_URL: _Response(302, headers={"location": REDIRECT_URL}),
+                REDIRECT_URL: _Response(200, b"preview", {"content-type": "image/jpeg"}),
+                REDIRECT_URL[: -len("=s512")] + "=s0": _Response(
+                    200, original, {"content-type": "image/jpeg"}
+                ),
+            }
+        )
+        result = self.client._normalize_frontend_image_generation_response(
+            _signed_payload()
+        )
+        with (
+            patch(
+                "src.services.flow_frontend.AsyncSession",
+                side_effect=[failing_session, working_session],
+            ) as session_cls,
+            patch("src.services.flow_frontend.asyncio.sleep", new=AsyncMock()),
+        ):
+            result = await self.client._inline_signed_frontend_images(
+                result, google_cookies=COOKIES
+            )
+
+        self.assertEqual(session_cls.call_count, 2)
+        fife_url = result["media"][0]["image"]["generatedImage"]["fifeUrl"]
+        self.assertEqual(
+            fife_url, "data:image/jpeg;base64," + base64.b64encode(original).decode()
+        )
+
+    async def test_exhausted_download_raises_instead_of_leaking_private_link(self):
         session = _Session({SIGNED_URL: _Response(403, b"denied")})
         result = self.client._normalize_frontend_image_generation_response(
             _signed_payload()
         )
-        with patch("src.services.flow_frontend.AsyncSession", return_value=session):
+        with (
+            patch("src.services.flow_frontend.AsyncSession", return_value=session) as session_cls,
+            patch("src.services.flow_frontend.asyncio.sleep", new=AsyncMock()),
+        ):
+            with self.assertRaises(RuntimeError) as ctx:
+                await self.client._inline_signed_frontend_images(
+                    result, google_cookies=COOKIES
+                )
+        self.assertEqual(session_cls.call_count, 3)
+        self.assertIn("Failed to download signed Flow image", str(ctx.exception))
+
+    async def test_s0_error_falls_back_to_valid_preview_bytes(self):
+        preview = b"\x89PNG\r\n\x1a\npreview-bytes"
+        session = _Session(
+            {
+                SIGNED_URL: _Response(302, headers={"location": REDIRECT_URL}),
+                REDIRECT_URL: _Response(200, preview, {"content-type": "image/png"}),
+                REDIRECT_URL[: -len("=s512")] + "=s0": RuntimeError("reset by peer"),
+            }
+        )
+        result = self.client._normalize_frontend_image_generation_response(
+            _signed_payload()
+        )
+        with (
+            patch("src.services.flow_frontend.AsyncSession", return_value=session),
+            patch("src.services.flow_frontend.asyncio.sleep", new=AsyncMock()),
+        ):
             result = await self.client._inline_signed_frontend_images(
                 result, google_cookies=COOKIES
             )
+        fife_url = result["media"][0]["image"]["generatedImage"]["fifeUrl"]
         self.assertEqual(
-            result["media"][0]["image"]["generatedImage"]["fifeUrl"], SIGNED_URL
+            fife_url, "data:image/png;base64," + base64.b64encode(preview).decode()
+        )
+
+    async def test_login_redirect_and_html_response_are_rejected(self):
+        login_session = _Session(
+            {
+                SIGNED_URL: _Response(
+                    302, headers={"location": "https://accounts.google.com/ServiceLogin"}
+                )
+            }
+        )
+        html_session = _Session(
+            {
+                SIGNED_URL: _Response(
+                    200, b"<html>login</html>", {"content-type": "text/html; charset=UTF-8"}
+                )
+            }
+        )
+        for bad_session in (login_session, html_session):
+            payload = self.client._normalize_frontend_image_generation_response(
+                _signed_payload()
+            )
+            with (
+                patch("src.services.flow_frontend.AsyncSession", return_value=bad_session),
+                patch("src.services.flow_frontend.asyncio.sleep", new=AsyncMock()),
+            ):
+                with self.assertRaises(RuntimeError):
+                    await self.client._inline_signed_frontend_images(
+                        payload, google_cookies=COOKIES
+                    )
+
+    def test_signed_download_transport_fault_does_not_penalize_healthy_token(self):
+        from src.services.generation_handler import GenerationHandler
+
+        handler = GenerationHandler.__new__(GenerationHandler)
+        self.assertFalse(
+            handler._should_count_token_error(
+                RuntimeError(
+                    "生成失败: Failed to download signed Flow image after 3 attempts: curl: (28) Operation timed out"
+                )
+            )
+        )
+        self.assertTrue(
+            handler._should_count_token_error(
+                RuntimeError(
+                    "生成失败: Failed to download signed Flow image after 3 attempts: Signed image link redirected to Google login"
+                )
+            )
         )
 
     async def test_legacy_image_links_are_not_refetched(self):
