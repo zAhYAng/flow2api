@@ -451,6 +451,17 @@ class Config:
         self._config["captcha"]["video_captcha_method"] = method
 
     @property
+    def browser_headless(self) -> bool:
+        """browser 模式是否启用无头模式（--headless=new / channel=chromium）。"""
+        return bool(self._config.get("captcha", {}).get("browser_headless", False))
+
+    def set_browser_headless(self, enabled: bool):
+        """设置 browser 模式是否启用无头模式。"""
+        if "captcha" not in self._config:
+            self._config["captcha"] = {}
+        self._config["captcha"]["browser_headless"] = bool(enabled)
+
+    @property
     def browser_launch_background(self) -> bool:
         """有头浏览器打码是否默认后台启动，避免抢占前台窗口。"""
         return self._config.get("captcha", {}).get("browser_launch_background", True)
