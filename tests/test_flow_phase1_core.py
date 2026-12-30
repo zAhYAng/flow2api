@@ -161,7 +161,10 @@ class AcceptedImageResultErrorTests(unittest.IsolatedAsyncioTestCase):
 
         self.assertIn("Failed to download signed Flow image", str(ctx.exception))
         self.assertTrue(ctx.exception.outcome_unknown)
-        client._current_rpc.assert_awaited_once()
+        self.assertEqual(
+            [call.kwargs["rpc_id"] for call in client._current_rpc.await_args_list],
+            ["ogiZ0b", "as29s"],
+        )
 
 
 class Nb3ThinkingAndNative2KScopingTests(unittest.IsolatedAsyncioTestCase):
