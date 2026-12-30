@@ -67,6 +67,7 @@ GEMINI_STATUS_MAP = {
     403: "PERMISSION_DENIED",
     404: "NOT_FOUND",
     409: "ABORTED",
+    410: "FAILED_PRECONDITION",
     429: "RESOURCE_EXHAUSTED",
     500: "INTERNAL",
     502: "UNAVAILABLE",
@@ -119,11 +120,67 @@ def _ensure_generation_handler() -> GenerationHandler:
 def _build_model_description(model_config: Dict[str, Any]) -> str:
     """Build a human-readable description for model listing endpoints."""
     description = f"{model_config['type'].capitalize()} generation"
-    if model_config["type"] == "image":
-        description += f" - {model_config['model_name']}"
-    else:
-        description += f" - {model_config['model_key']}"
+    detail = (
+        model_config.get("model_name")
+        if model_config.get("type") == "image"
+        else model_config.get("model_key") or model_config.get("model_name")
+    )
+    if detail:
+        description += f" - {detail}"
     return description
+
+
+def _fallback_is_active_flow_video_model_key(model_key: str) -> bool:
+    """Fallback mirror of generation_handler._is_active_flow_video_model_key."""
+    key = str(model_key or "").strip().lower()
+    if not key:
+        return False
+    if key.startswith("macaron_cookie"):
+        return True
+    if (
+        key.startswith("veo_3_1_")
+        and "lite" in key
+        and "extension" not in key
+        and "extend" not in key
+    ):
+        return True
+    return False
+
+
+def _is_model_config_deprecated(cfg: Optional[Dict[str, Any]]) -> bool:
+    if not cfg:
+        return False
+    if "deprecated" in cfg:
+        return bool(cfg.get("deprecated"))
+    if cfg.get("type") != "video":
+        return False
+    from ..services import generation_handler as generation_handler_module
+
+    is_active_fn = getattr(
+        generation_handler_module,
+        "_is_active_flow_video_model_key",
+        _fallback_is_active_flow_video_model_key,
+    )
+    model_key = str(cfg.get("model_key") or "")
+    reference_model_key = str(cfg.get("reference_model_key") or "")
+    return not (
+        is_active_fn(model_key)
+        and (not reference_model_key or is_active_fn(reference_model_key))
+    )
+
+
+def _lookup_model_config(model: str) -> Optional[Dict[str, Any]]:
+    cfg = MODEL_CONFIG.get(model)
+    if cfg is not None:
+        return cfg
+    resolved = resolve_model_name(model, model_config=MODEL_CONFIG)
+    if resolved and resolved != model:
+        return MODEL_CONFIG.get(resolved)
+    return None
+
+
+def _is_deprecated_model(model: str) -> bool:
+    return _is_model_config_deprecated(_lookup_model_config(model))
 
 
 def _get_openai_model_catalog() -> List[Dict[str, str]]:
@@ -134,6 +191,7 @@ def _get_openai_model_catalog() -> List[Dict[str, str]]:
             "description": description,
         }
         for model_id, description in get_friendly_model_aliases().items()
+        if not _is_deprecated_model(model_id)
     ]
 
 
@@ -145,19 +203,30 @@ def _get_internal_openai_model_catalog() -> List[Dict[str, str]]:
             "description": _build_model_description(model_config),
         }
         for model_id, model_config in MODEL_CONFIG.items()
+        if model_config.get("listed", True) and not _is_model_config_deprecated(model_config)
     ]
 
 
 def _get_gemini_model_catalog() -> Dict[str, str]:
     """Collect Gemini-compatible model metadata for /models endpoints."""
-    return dict(get_friendly_model_aliases())
+    return {
+        model_id: description
+        for model_id, description in get_friendly_model_aliases().items()
+        if not _is_deprecated_model(model_id)
+    }
 
 
 def _get_internal_gemini_model_catalog() -> Dict[str, str]:
     """Collect full Gemini-compatible model metadata including internal long IDs."""
-    catalog: Dict[str, str] = dict(get_base_model_aliases())
+    catalog: Dict[str, str] = {
+        model_id: description
+        for model_id, description in get_base_model_aliases().items()
+        if not _is_deprecated_model(model_id)
+    }
 
     for model_id, model_config in MODEL_CONFIG.items():
+        if not model_config.get("listed", True) or _is_model_config_deprecated(model_config):
+            continue
         catalog.setdefault(model_id, _build_model_description(model_config))
 
     return catalog
@@ -272,6 +341,56 @@ async def retrieve_image_data(url: str) -> Optional[bytes]:
     return None
 
 
+def _redact_uri_fallback(cleaned: str) -> str:
+    """Conservatively redact userinfo, query, and fragment when urlparse fails."""
+    scheme, rest = cleaned.split("://", 1)
+    no_fragment = rest.split("#", 1)[0]
+    has_query = "?" in no_fragment
+    before_query = no_fragment.split("?", 1)[0]
+    if "/" in before_query:
+        authority, path = before_query.split("/", 1)
+        path = f"/{path}"
+    else:
+        authority, path = before_query, ""
+    if "@" in authority:
+        authority = authority.rsplit("@", 1)[1]
+    rebuilt = f"{scheme}://{authority}{path}"
+    if has_query:
+        rebuilt = f"{rebuilt}?<redacted>"
+    return rebuilt
+
+
+def _format_untrusted_uri_for_error(uri: str, max_len: int = 160) -> str:
+    """Sanitize and bound untrusted URI strings before echoing them in HTTP 400 details."""
+    cleaned = re.sub(r"[\x00-\x1f\x7f]+", " ", str(uri)).strip()
+    lowered = cleaned.lower()
+    if "://" in cleaned and not lowered.startswith("data:"):
+        try:
+            parsed = urlparse(cleaned)
+            host = parsed.hostname or ""
+        except ValueError:
+            cleaned = _redact_uri_fallback(cleaned)
+        else:
+            if parsed.scheme:
+                if ":" in host and not host.startswith("["):
+                    host = f"[{host}]"
+                try:
+                    port = parsed.port
+                except ValueError:
+                    port = None
+                netloc = f"{host}:{port}" if port is not None else host
+                rebuilt = f"{parsed.scheme}://{netloc}{parsed.path}"
+                if parsed.query:
+                    rebuilt = f"{rebuilt}?<redacted>"
+                cleaned = rebuilt
+            else:
+                cleaned = _redact_uri_fallback(cleaned)
+
+    if len(cleaned) > max_len:
+        return f"{cleaned[:max_len]}... (truncated, {len(uri)} chars total)"
+    return cleaned
+
+
 async def _load_image_bytes_from_uri(uri: str) -> bytes:
     if not uri:
         raise HTTPException(status_code=400, detail="Image URI cannot be empty")
@@ -284,9 +403,11 @@ async def _load_image_bytes_from_uri(uri: str) -> bytes:
         image_bytes = await retrieve_image_data(uri)
         if image_bytes:
             return image_bytes
-        raise HTTPException(status_code=400, detail=f"Failed to load image from {uri}")
+        safe_uri = _format_untrusted_uri_for_error(uri)
+        raise HTTPException(status_code=400, detail=f"Failed to load image from {safe_uri}")
 
-    raise HTTPException(status_code=400, detail=f"Unsupported image URI: {uri}")
+    safe_uri = _format_untrusted_uri_for_error(uri)
+    raise HTTPException(status_code=400, detail=f"Unsupported image URI: {safe_uri}")
 
 
 def _coerce_gemini_contents(raw_contents: Optional[List[Any]]) -> List[GeminiContent]:
@@ -626,6 +747,35 @@ def _build_gemini_error_payload(status_code: int, message: str) -> Dict[str, Any
             "status": GEMINI_STATUS_MAP.get(status_code, "UNKNOWN"),
         }
     }
+
+
+def _get_deprecated_model_error(model: str) -> Optional[str]:
+    cfg = _lookup_model_config(model)
+    if cfg and _is_model_config_deprecated(cfg):
+        replacement = cfg.get("replacement") or (
+            "omni-1.2-flash-extend"
+            if cfg.get("video_type") == "extend"
+            else "omni-1.2-flash"
+        )
+        return (
+            f"Model '{model}' has been deprecated by Google Flow "
+            f"(DEPRECATED_MODEL_KEY). Use '{replacement}' instead."
+        )
+    return None
+
+
+def _deprecated_model_response(model: str, *, gemini: bool) -> Optional[JSONResponse]:
+    message = _get_deprecated_model_error(model)
+    if not message:
+        return None
+    content = _build_gemini_error_payload(410, message) if gemini else {
+        "error": {
+            "message": message,
+            "type": "invalid_request_error",
+            "code": "model_deprecated",
+        }
+    }
+    return JSONResponse(status_code=410, content=content)
 
 
 def _build_gemini_error_response_from_handler(payload: Dict[str, Any]) -> JSONResponse:
@@ -1186,6 +1336,12 @@ async def get_gemini_model(model: str, api_key: str = Depends(verify_api_key_fle
     catalog = _get_gemini_model_catalog()
     description = catalog.get(model)
     if not description:
+        deprecated_msg = _get_deprecated_model_error(model)
+        if deprecated_msg:
+            return JSONResponse(
+                status_code=410,
+                content=_build_gemini_error_payload(410, deprecated_msg),
+            )
         return JSONResponse(
             status_code=404,
             content=_build_gemini_error_payload(404, f"Model not found: {model}"),
@@ -1204,6 +1360,9 @@ async def predict_video_long_running(
         "veo-3.1-fast-generate-preview": "Veo 3.1 - Fast",
         "veo-3.1-lite-generate-preview": "Veo 3.1 - Lite",
     }.get(model, model)
+    deprecated = _deprecated_model_response(model, gemini=True)
+    if deprecated:
+        return deprecated
     instances = payload.get("instances")
     if not isinstance(instances, list) or len(instances) != 1 or not isinstance(instances[0], dict):
         return JSONResponse(status_code=400, content=_build_gemini_error_payload(400, "Exactly one video instance is required"))
@@ -1312,6 +1471,10 @@ async def predict_video_long_running(
         }
     )
     resolved = _resolve_request_model(resolution_model, params, images=reference_images or images)
+    if resolved != model:
+        deprecated = _deprecated_model_response(resolved, gemini=True)
+        if deprecated:
+            return deprecated
     model_config = MODEL_CONFIG.get(resolved)
     if not model_config or model_config.get("type") != "video":
         return JSONResponse(status_code=400, content=_build_gemini_error_payload(400, f"Model is not a video model: {model}"))
@@ -1387,7 +1550,14 @@ async def create_chat_completion(
 ):
     """OpenAI-compatible unified generation endpoint."""
     try:
+        deprecated = _deprecated_model_response(request.model, gemini=False)
+        if deprecated:
+            return deprecated
         normalized = await _normalize_openai_request(request, raw_request=raw_request)
+        if normalized.model != request.model:
+            deprecated = _deprecated_model_response(normalized.model, gemini=False)
+            if deprecated:
+                return deprecated
         if not normalized.prompt:
             raise HTTPException(status_code=400, detail="Prompt cannot be empty")
 
@@ -1434,7 +1604,14 @@ async def generate_content(
 ):
     """Gemini official generateContent endpoint."""
     try:
+        deprecated = _deprecated_model_response(model, gemini=True)
+        if deprecated:
+            return deprecated
         normalized = await _normalize_gemini_request(model, request, raw_request=raw_request)
+        if normalized.model != model:
+            deprecated = _deprecated_model_response(normalized.model, gemini=True)
+            if deprecated:
+                return deprecated
         if not normalized.prompt:
             raise HTTPException(status_code=400, detail="Prompt cannot be empty")
 
@@ -1497,7 +1674,14 @@ async def stream_generate_content(
 ):
     """Gemini official streamGenerateContent endpoint."""
     try:
+        deprecated = _deprecated_model_response(model, gemini=True)
+        if deprecated:
+            return deprecated
         normalized = await _normalize_gemini_request(model, request, raw_request=raw_request)
+        if normalized.model != model:
+            deprecated = _deprecated_model_response(normalized.model, gemini=True)
+            if deprecated:
+                return deprecated
         if not normalized.prompt:
             raise HTTPException(status_code=400, detail="Prompt cannot be empty")
 

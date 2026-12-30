@@ -1,5 +1,6 @@
 """Validate exported Google cookies against the current Flow frontend."""
 
+import asyncio
 import hashlib
 import json
 import re
@@ -22,6 +23,9 @@ from .browser_cookie_utils import (
 
 FLOW_BASE = "https://flow.google.com"
 IMPERSONATE = "chrome"
+ROTATE_COOKIES_URL = "https://accounts.google.com/RotateCookies"
+ROTATE_COOKIES_BODY = '[000,"-0000000000000000000"]'
+_ROTATE_TRIGGER_COOKIES = frozenset({"__Secure-1PSID", "__Secure-3PSID", "SID"})
 
 
 def extract_flow_account_email(html: str) -> str:
@@ -93,7 +97,7 @@ def _export_cookie_jar(jar: CookieJar, original: str) -> str:
             item["name"],
             str(
                 item.get("domain") or urlparse(item.get("url", FLOW_BASE)).hostname
-            ).lstrip("."),
+            ).lstrip(".").lower(),
             item.get("path", "/"),
         ): item
         for item in parse_browser_cookie_payload(original)
@@ -102,7 +106,7 @@ def _export_cookie_jar(jar: CookieJar, original: str) -> str:
     items = []
     for cookie in jar:
         original_item = original_attributes.get(
-            (cookie.name, cookie.domain.lstrip("."), cookie.path), {}
+            (cookie.name, cookie.domain.lstrip(".").lower(), cookie.path), {}
         )
         item = {
             "name": cookie.name,
@@ -126,6 +130,89 @@ def _export_cookie_jar(jar: CookieJar, original: str) -> str:
 
 class ProtocolLogin:
     """Refresh the scoped Google/Flow cookie jar through the current frontend."""
+
+    _ROTATE_MAX_ATTEMPTS = 2
+    _ROTATE_RETRY_DELAY_SECONDS = 1.5
+
+    @staticmethod
+    def _is_transient_rotate_error(exc: Exception) -> bool:
+        if isinstance(exc, (TimeoutError, ConnectionError, asyncio.TimeoutError)):
+            return True
+        text = str(exc or "").lower()
+        return any(
+            marker in text
+            for marker in (
+                "curl: (28)",
+                "timed out",
+                "timeout",
+                "connection reset",
+                "could not connect",
+                "connect tunnel failed",
+                "curl: (7)",
+                "curl: (52)",
+                "curl: (56)",
+                "unexpected eof",
+                "ssl_error_eof",
+                "eof occurred",
+            )
+        )
+
+    async def _post_rotate_google_cookies(self, post_fn: Any) -> Any:
+        max_attempts = max(1, int(getattr(self, "_ROTATE_MAX_ATTEMPTS", 2) or 1))
+        retry_delay = max(
+            0.0, float(getattr(self, "_ROTATE_RETRY_DELAY_SECONDS", 1.5) or 0.0)
+        )
+        for attempt in range(max_attempts):
+            try:
+                return await post_fn(
+                    ROTATE_COOKIES_URL,
+                    headers={
+                        "Content-Type": "application/json",
+                        "Origin": "https://accounts.google.com",
+                        "Referer": "https://accounts.google.com/",
+                    },
+                    data=ROTATE_COOKIES_BODY,
+                    timeout=15,
+                )
+            except Exception as exc:
+                if attempt + 1 < max_attempts and self._is_transient_rotate_error(exc):
+                    if retry_delay > 0:
+                        await asyncio.sleep(retry_delay)
+                    continue
+                raise
+
+    @staticmethod
+    def _has_google_account_cookies(cookie_jar: CookieJar) -> bool:
+        for cookie in cookie_jar:
+            if cookie.name not in _ROTATE_TRIGGER_COOKIES:
+                continue
+            domain = str(cookie.domain or "").lower()
+            if (
+                (domain.lstrip(".") == "google.com" and cookie.domain_specified)
+                or domain.lstrip(".") == "accounts.google.com"
+            ):
+                return True
+        return False
+
+    async def _try_rotate_google_cookies(
+        self, session: AsyncSession, cookie_jar: CookieJar
+    ) -> None:
+        if not self._has_google_account_cookies(cookie_jar):
+            return
+        post_fn = getattr(session, "post", None)
+        if not callable(post_fn):
+            return
+        try:
+            response = await self._post_rotate_google_cookies(post_fn)
+            status = getattr(response, "status_code", None)
+            if status is not None and status >= 400:
+                debug_logger.log_warning(
+                    f"[PROTOCOL_LOGIN] RotateCookies 返回 HTTP {status}，继续校验 Flow 登录态"
+                )
+        except Exception as exc:
+            debug_logger.log_warning(
+                f"[PROTOCOL_LOGIN] RotateCookies 轮换异常，继续校验 Flow 登录态: {exc}"
+            )
 
     async def login(
         self,
@@ -157,6 +244,7 @@ class ProtocolLogin:
 
         try:
             async with AsyncSession(**session_kwargs) as session:
+                await self._try_rotate_google_cookies(session, cookie_jar)
                 response = await session.get(
                     f"{FLOW_BASE}/projects",
                     headers={
