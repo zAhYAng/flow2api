@@ -21,7 +21,7 @@ from ..core.logger import debug_logger
 # 简化模型名 → 基础模型名前缀 的映射
 # ──────────────────────────────────────────────
 IMAGE_BASE_MODELS = {
-    # Nano Banana 3 (BELUGA_THINKING_MED / paper_volcano)
+    # Nano Banana 3 (BELUGA_THINKING_MED + thinking_level enum / paper_volcano)
     "nano-banana-3": "nano-banana-3",
     "nanobanana-3": "nano-banana-3",
     "nano-banana3": "nano-banana-3",
@@ -1469,6 +1469,15 @@ def resolve_model_name(
             )
             return resolved
 
+        if model_config and "-thinking-med-" in resolved:
+            medium_resolved = resolved.replace("-thinking-med-", "-thinking-medium-")
+            if medium_resolved in model_config:
+                debug_logger.log_info(
+                    f"[MODEL_RESOLVER] 模型名转换: {model} → {medium_resolved} "
+                    f"(aspectRatio={aspect_ratio}, imageSize={final_size or 'default'}, thinking={effective_thinking or 'default'})"
+                )
+                return medium_resolved
+
         if model_config and model in model_config:
             return model
 
@@ -1527,8 +1536,63 @@ def resolve_model_name(
     return model
 
 
-def get_base_model_aliases() -> Dict[str, str]:
-    """返回所有简化模型名（别名）及其描述，用于 /v1/models 接口展示。"""
+def _is_active_flow_video_model_key(model_key: str) -> bool:
+    """Return True if an upstream Flow video model key is still active in Flow's catalog.
+
+    Verified against live Flow HTrJv MODEL_CONFIG (Dec 2026):
+    - Omni 1.2 Flash (`macaron_cookie_*`) replaced Omni 1.1 (`abra_*`), Veo 3.1 Fast, and Veo 3.1 Quality.
+    - Veo 3.1 Lite remains active for T2V/I2V/R2V/interpolation, without extend (`veo_3_1_extension_lite` is retired).
+    """
+    key = str(model_key or "").strip().lower()
+    if not key:
+        return False
+    if key.startswith("macaron_cookie"):
+        return True
+    if (
+        key.startswith("veo_3_1_")
+        and "lite" in key
+        and "extension" not in key
+        and "extend" not in key
+    ):
+        return True
+    return False
+
+
+def _is_active_video_base(base_key: str) -> bool:
+    key = str(base_key or "").strip().lower()
+    if not key:
+        return False
+    if _is_active_flow_video_model_key(key):
+        return True
+    if key.startswith("omni_1_2") or key.startswith("omni-1.2"):
+        return True
+    return False
+
+
+def is_active_flow_video_alias(alias_or_base: str) -> bool:
+    """Return True if a video alias or base model key maps to an active Flow video model."""
+    raw = str(alias_or_base or "").strip()
+    if not raw:
+        return False
+    target = FRIENDLY_VIDEO_ALIASES.get(raw, raw)
+    return _is_active_video_base(target)
+
+
+RETIRED_FLOW_VIDEO_ALIASES = frozenset(
+    {
+        alias
+        for alias in (*VIDEO_BASE_MODELS.keys(), *FRIENDLY_VIDEO_ALIASES.keys())
+        if not is_active_flow_video_alias(alias)
+    }
+)
+
+
+def get_base_model_aliases(*, include_deprecated: bool = False) -> Dict[str, str]:
+    """返回所有简化模型名（别名）及其描述，用于 /v1/models/aliases 接口展示。
+
+    默认过滤已下线的 Flow 视频模型（Omni 1.1 / Veo 3.1 Fast / Veo 3.1 Quality / Veo 3.1 Extend），
+    仅暴露当前活跃模型。
+    """
     aliases = {}
 
     for alias, base in IMAGE_BASE_MODELS.items():
@@ -1541,11 +1605,15 @@ def get_base_model_aliases() -> Dict[str, str]:
         aliases[alias] = f"Image generation (alias) - {'; '.join(desc_parts)}"
 
     for alias in VIDEO_BASE_MODELS:
+        if not include_deprecated and not is_active_flow_video_alias(alias):
+            continue
         aliases[alias] = (
             "Video generation (alias) - supports landscape/portrait via generationConfig"
         )
 
     for alias, base in FRIENDLY_VIDEO_ALIASES.items():
+        if not include_deprecated and not is_active_flow_video_alias(alias):
+            continue
         display_name = VIDEO_ALIAS_DISPLAY_NAMES.get(alias, alias)
         aliases[alias] = (
             f"Video generation (friendly alias) - {display_name}; base: {base}; "
@@ -1556,11 +1624,12 @@ def get_base_model_aliases() -> Dict[str, str]:
     return aliases
 
 
-def get_friendly_model_aliases() -> Dict[str, str]:
+def get_friendly_model_aliases(*, include_deprecated: bool = True) -> Dict[str, str]:
     """Return intuitive display model names for /v1/models and /v1beta/models.
 
     All canonical hyphenated IDs (e.g. "nano-banana-3", "gemini-3.1-flash-image",
     "omni-1.2-flash-extend", "veo-3.1-fast") remain fully callable via resolve_model_name().
+    Pass ``include_deprecated=False`` to omit retired Flow video display entries.
     """
     aliases: Dict[str, str] = {}
 
@@ -1589,6 +1658,8 @@ def get_friendly_model_aliases() -> Dict[str, str]:
         "Veo 3.1 - Fast",
         "Veo 3.1 - Quality",
     ):
+        if not include_deprecated and not is_active_flow_video_alias(alias):
+            continue
         base = FRIENDLY_VIDEO_ALIASES[alias]
         display_name = VIDEO_ALIAS_DISPLAY_NAMES.get(alias, alias)
         if alias == "Omni 1.2 Flash Extend":

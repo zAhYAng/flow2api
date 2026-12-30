@@ -18,8 +18,44 @@ import uuid
 from datetime import datetime, timedelta, timezone
 from typing import Any, Awaitable, Callable, Dict, List, Optional, Tuple, Union
 
+from ..core import account_tiers as _account_tiers
 from ..core.logger import debug_logger
 from .browser_cookie_utils import validate_flow_cookie_storage
+
+PAYGATE_TIER_NOT_PAID = getattr(
+    _account_tiers, "PAYGATE_TIER_NOT_PAID", "PAYGATE_TIER_NOT_PAID"
+)
+PAYGATE_TIER_ONE = getattr(_account_tiers, "PAYGATE_TIER_ONE", "PAYGATE_TIER_ONE")
+PAYGATE_TIER_TWO = getattr(_account_tiers, "PAYGATE_TIER_TWO", "PAYGATE_TIER_TWO")
+PAYGATE_TIER_TIER1P5 = getattr(
+    _account_tiers, "PAYGATE_TIER_TIER1P5", "PAYGATE_TIER_TIER1P5"
+)
+KNOWN_PAYGATE_TIERS = getattr(
+    _account_tiers,
+    "KNOWN_PAYGATE_TIERS",
+    {
+        PAYGATE_TIER_NOT_PAID,
+        PAYGATE_TIER_ONE,
+        PAYGATE_TIER_TWO,
+        PAYGATE_TIER_TIER1P5,
+    },
+)
+
+
+def _canonicalize_paygate_tier(user_paygate_tier: Optional[str]) -> Optional[str]:
+    fn = getattr(_account_tiers, "canonicalize_paygate_tier", None)
+    if callable(fn):
+        return fn(user_paygate_tier)
+    cleaned = str(user_paygate_tier or "").strip()
+    if not cleaned:
+        return None
+    upper = cleaned.upper()
+    if upper == "PAYGATE_TIER_ONE_POINT_FIVE":
+        return PAYGATE_TIER_TIER1P5
+    if upper in KNOWN_PAYGATE_TIERS:
+        return upper
+    return cleaned
+
 
 def _safe_updated_flow_cookies(owner, original) -> str:
     """读取 Cookie 最新快照，缺失实现时安全降级。
@@ -37,18 +73,81 @@ def _safe_updated_flow_cookies(owner, original) -> str:
         return str(original or "").strip()
 
 
+def is_content_policy_error(error: Any) -> bool:
+    """Content/safety policy refusal from Flow — client-side 400, not a token fault."""
+    text = str(error or "").lower()
+    return any(
+        marker in text
+        for marker in (
+            "public_error_unsafe_generation",
+            "public_error_prominent_people_filter_failed",
+            "public_error_minor_detected",
+            "public_error_child_safety",
+            "public_error_sexual_content",
+            "public_error_violence",
+            "public_error_hate_speech",
+            "content_policy_violation",
+        )
+    )
+
+
+class ImageResultError(RuntimeError):
+    """Flow accepted the image request, but its result could not be processed."""
+
+    outcome_unknown = True
+    submission_uncertain = True
+
+
+FLOW_PAYGATE_TIER_BY_NUMBER = {
+    1: PAYGATE_TIER_ONE,
+    2: PAYGATE_TIER_TWO,
+    3: PAYGATE_TIER_NOT_PAID,
+    8: PAYGATE_TIER_TIER1P5,
+}
+
+
+def _nzlxg_integer(value: Any) -> Optional[int]:
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, int) or (isinstance(value, float) and value.is_integer()):
+        return int(value)
+    if isinstance(value, str) and value.strip().isdecimal():
+        return int(value.strip())
+    return None
+
+
+def _extract_nzlxg_paygate_tier(values: list, credits: int) -> str:
+    """Use the tier field when known, retaining the balance-based default for older replies."""
+    raw = values[1] if len(values) > 1 else None
+    tier = FLOW_PAYGATE_TIER_BY_NUMBER.get(_nzlxg_integer(raw))
+    if tier is None and isinstance(raw, str):
+        tier = _canonicalize_paygate_tier(raw)
+    if tier in KNOWN_PAYGATE_TIERS:
+        return tier
+    return PAYGATE_TIER_ONE if credits > 0 else PAYGATE_TIER_NOT_PAID
+
+
+def _extract_nzlxg_next_refresh_at(values: list) -> Optional[int]:
+    """Read Unix seconds from a scalar or [seconds, nanoseconds] timestamp."""
+    slot = values[6] if len(values) > 6 else None
+    if isinstance(slot, list):
+        slot = slot[0] if slot else None
+    seconds = _nzlxg_integer(slot)
+    return seconds if seconds is not None and seconds > 1_000_000_000 else None
+
+
 class CurrentFlowClientMixin:
     FRONTEND_ACCESS_TOKEN = "flow-frontend-cookie"
     CURRENT_IMAGE_MODELS = frozenset(
         {
             "BELUGA",
-            "BELUGA_THINKING_LOW",
             "BELUGA_THINKING_MED",
-            "BELUGA_THINKING_HIGH",
+            "BELUGA_VERTEX",
             "HARBOR_SEAL",
             "GEM_PIX_2",
         }
     )
+    NATIVE_2K_IMAGE_MODELS = frozenset({"BELUGA_THINKING_MED"})
 
     def _get_runtime_config(self):
         raise NotImplementedError
@@ -220,27 +319,12 @@ class CurrentFlowClientMixin:
             token_id=token_id,
         )
         values = payload if isinstance(payload, list) else []
-        credits = next(
-            (
-                int(value)
-                for value in values
-                if isinstance(value, (int, float)) and not isinstance(value, bool)
-            ),
-            0,
-        )
-        tier_code = values[1] if len(values) > 1 and isinstance(values[1], int) else None
-        service_tier = values[3] if len(values) > 3 and isinstance(values[3], int) else None
-
-        if tier_code == 1 or service_tier == 2:
-            resolved_tier = "PAYGATE_TIER_ONE"
-        elif tier_code == 2 or service_tier == 3:
-            resolved_tier = "PAYGATE_TIER_TWO"
-        else:
-            resolved_tier = "PAYGATE_TIER_NOT_PAID"
-
+        # Only slot zero is a balance. Later fields include tier and timestamp numbers.
+        credits = (_nzlxg_integer(values[0]) or 0) if values else 0
         return {
             "credits": credits,
-            "userPaygateTier": resolved_tier,
+            "userPaygateTier": _extract_nzlxg_paygate_tier(values, credits),
+            "nextRefreshAt": _extract_nzlxg_next_refresh_at(values),
             "frontendRpc": "nzlxg",
         }
 
@@ -649,6 +733,11 @@ class CurrentFlowClientMixin:
                     max(float(self._get_runtime_config().flow_image_request_timeout or 90), 90.0),
                     max(15.0, remaining_after_captcha),
                 )
+                effective_image_resolution = (
+                    image_resolution
+                    if model_name in self.NATIVE_2K_IMAGE_MODELS
+                    else None
+                )
                 session_id = str(uuid.uuid4()).upper()
                 payload = await self._current_rpc(
                     rpc_id="ogiZ0b",
@@ -661,7 +750,7 @@ class CurrentFlowClientMixin:
                         session_id=session_id,
                         image_inputs=image_inputs,
                         thinking_level=thinking_level,
-                        image_resolution=image_resolution,
+                        image_resolution=effective_image_resolution,
                     ),
                     google_cookies=google_cookies,
                     token_id=token_id,
@@ -684,10 +773,13 @@ class CurrentFlowClientMixin:
                 attempt["error"] = str(error)[:240]
                 attempt["duration_ms"] = int((time.time() - started_at) * 1000)
                 trace["generation_attempts"].append(attempt)
-                if (
-                    submission_accepted
-                    or bool(getattr(error, "outcome_unknown", False))
-                    or bool(getattr(error, "submission_uncertain", False))
+                if is_content_policy_error(error):
+                    raise
+                if submission_accepted:
+                    # Propagate acceptance to the handler's native 2K fallback too.
+                    raise ImageResultError(str(error)) from error
+                if getattr(error, "outcome_unknown", False) or getattr(
+                    error, "submission_uncertain", False
                 ):
                     error.submission_uncertain = True
                     raise
@@ -1080,6 +1172,8 @@ class CurrentFlowClientMixin:
                 )
             except Exception as error:
                 last_error = error
+                if is_content_policy_error(error):
+                    raise
                 if submission_accepted:
                     error.submission_uncertain = True
                 if any(getattr(error, flag, False) for flag in (
