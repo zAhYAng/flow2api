@@ -3,6 +3,7 @@ import asyncio
 import base64
 from datetime import datetime, timezone
 import json
+import re
 import time
 from pathlib import Path
 from typing import Optional, AsyncGenerator, List, Dict, Any
@@ -15,12 +16,46 @@ from ..core.account_tiers import (
     PAYGATE_TIER_ONE,
     PAYGATE_TIER_TWO,
     get_paygate_tier_label,
+    get_paygate_tier_rank,
     get_required_paygate_tier_for_model,
     normalize_user_paygate_tier,
     supports_model_for_tier,
 )
+from . import flow_current as _flow_current_module
 from .file_cache import FileCache
 from .image_upscaler import ImageUpscaler
+
+_FALLBACK_CONTENT_POLICY_MARKERS = (
+    "public_error_unsafe_generation",
+    "public_error_prominent_people_filter_failed",
+    "public_error_minor_detected",
+    "public_error_child_safety",
+    "public_error_sexual_content",
+    "public_error_violence",
+    "public_error_hate_speech",
+    "content_policy_violation",
+)
+
+
+def _fallback_is_content_policy_error(error: Any) -> bool:
+    """Content/safety policy refusal from Flow — client-side 400, not a token fault."""
+    text = str(error or "").lower()
+    return any(marker in text for marker in _FALLBACK_CONTENT_POLICY_MARKERS)
+
+
+class _FallbackImageResultError(RuntimeError):
+    """Flow accepted the image request, but its result could not be processed."""
+
+    outcome_unknown = True
+    submission_uncertain = True
+
+
+ImageResultError = getattr(
+    _flow_current_module, "ImageResultError", _FallbackImageResultError
+)
+is_content_policy_error = getattr(
+    _flow_current_module, "is_content_policy_error", _fallback_is_content_policy_error
+)
 
 
 _IMAGE_ASPECT_ENUM_MAP = {
@@ -756,6 +791,7 @@ for _aspect_slug, _aspect_enum in _IMAGE_ASPECT_ENUM_MAP.items():
         "model_name": "BELUGA_THINKING_MED",
         "aspect_ratio": _aspect_enum,
         "thinking_level": "med",
+        "native_2k": True,
         "native_image_resolution": "1k",
     }
     MODEL_CONFIG[f"{_base_key}-2k"] = {
@@ -763,6 +799,7 @@ for _aspect_slug, _aspect_enum in _IMAGE_ASPECT_ENUM_MAP.items():
         "model_name": "BELUGA_THINKING_MED",
         "aspect_ratio": _aspect_enum,
         "thinking_level": "med",
+        "native_2k": True,
         "native_image_resolution": "2k",
         "upsample": "UPSAMPLE_IMAGE_RESOLUTION_2K",
     }
@@ -771,6 +808,7 @@ for _aspect_slug, _aspect_enum in _IMAGE_ASPECT_ENUM_MAP.items():
         "model_name": "BELUGA_THINKING_MED",
         "aspect_ratio": _aspect_enum,
         "thinking_level": "med",
+        "native_2k": True,
         "native_image_resolution": "2k",
         "upsample": "UPSAMPLE_IMAGE_RESOLUTION_4K",
     }
@@ -779,6 +817,7 @@ for _aspect_slug, _aspect_enum in _IMAGE_ASPECT_ENUM_MAP.items():
         "model_name": "BELUGA_THINKING_MED",
         "aspect_ratio": _aspect_enum,
         "thinking_level": "med",
+        "native_2k": True,
         "native_image_resolution": "2k",
         "upsample": "UPSAMPLE_IMAGE_RESOLUTION_E",
     }
@@ -792,6 +831,7 @@ for _lvl in ("low", "med", "high"):
             "model_name": "BELUGA_THINKING_MED",
             "aspect_ratio": _aspect_enum,
             "thinking_level": _lvl,
+            "native_2k": True,
             "native_image_resolution": "1k",
         }
         MODEL_CONFIG[f"{_key}-2k"] = {
@@ -799,6 +839,7 @@ for _lvl in ("low", "med", "high"):
             "model_name": "BELUGA_THINKING_MED",
             "aspect_ratio": _aspect_enum,
             "thinking_level": _lvl,
+            "native_2k": True,
             "native_image_resolution": "2k",
             "upsample": "UPSAMPLE_IMAGE_RESOLUTION_2K",
         }
@@ -807,6 +848,7 @@ for _lvl in ("low", "med", "high"):
             "model_name": "BELUGA_THINKING_MED",
             "aspect_ratio": _aspect_enum,
             "thinking_level": _lvl,
+            "native_2k": True,
             "native_image_resolution": "2k",
             "upsample": "UPSAMPLE_IMAGE_RESOLUTION_4K",
         }
@@ -815,41 +857,81 @@ for _lvl in ("low", "med", "high"):
             "model_name": "BELUGA_THINKING_MED",
             "aspect_ratio": _aspect_enum,
             "thinking_level": _lvl,
+            "native_2k": True,
             "native_image_resolution": "2k",
             "upsample": "UPSAMPLE_IMAGE_RESOLUTION_E",
         }
 
-# Nano Banana 2.1 思考等级图片模型 (Thinking Level)
-for _lvl in ("low", "med", "high", "minimal"):
+# Nano Banana 3 思考等级兼容别名 (gemini-3.1-flash-image-thinking-low/med/medium/high -> BELUGA_THINKING_MED + native_2k)
+# minimal 保持映射到 BELUGA 且不开启 native_2k
+for _lvl in ("low", "med", "medium", "high"):
     for _aspect, _aspect_enum in _IMAGE_ASPECT_ENUM_MAP.items():
         _key = f"gemini-3.1-flash-image-thinking-{_lvl}-{_aspect}"
         MODEL_CONFIG[_key] = {
             "type": "image",
-            "model_name": "BELUGA",
+            "model_name": "BELUGA_THINKING_MED",
             "aspect_ratio": _aspect_enum,
             "thinking_level": _lvl,
+            "native_2k": True,
+            "native_image_resolution": "1k",
         }
         MODEL_CONFIG[f"{_key}-2k"] = {
             "type": "image",
-            "model_name": "BELUGA",
+            "model_name": "BELUGA_THINKING_MED",
             "aspect_ratio": _aspect_enum,
             "upsample": "UPSAMPLE_IMAGE_RESOLUTION_2K",
             "thinking_level": _lvl,
+            "native_2k": True,
+            "native_image_resolution": "2k",
         }
         MODEL_CONFIG[f"{_key}-4k"] = {
             "type": "image",
-            "model_name": "BELUGA",
+            "model_name": "BELUGA_THINKING_MED",
             "aspect_ratio": _aspect_enum,
             "upsample": "UPSAMPLE_IMAGE_RESOLUTION_4K",
             "thinking_level": _lvl,
+            "native_2k": True,
+            "native_image_resolution": "2k",
         }
         MODEL_CONFIG[f"{_key}-8k"] = {
             "type": "image",
-            "model_name": "BELUGA",
+            "model_name": "BELUGA_THINKING_MED",
             "aspect_ratio": _aspect_enum,
             "upsample": "UPSAMPLE_IMAGE_RESOLUTION_E",
             "thinking_level": _lvl,
+            "native_2k": True,
+            "native_image_resolution": "2k",
         }
+
+for _aspect, _aspect_enum in _IMAGE_ASPECT_ENUM_MAP.items():
+    _key = f"gemini-3.1-flash-image-thinking-minimal-{_aspect}"
+    MODEL_CONFIG[_key] = {
+        "type": "image",
+        "model_name": "BELUGA",
+        "aspect_ratio": _aspect_enum,
+        "thinking_level": "minimal",
+    }
+    MODEL_CONFIG[f"{_key}-2k"] = {
+        "type": "image",
+        "model_name": "BELUGA",
+        "aspect_ratio": _aspect_enum,
+        "upsample": "UPSAMPLE_IMAGE_RESOLUTION_2K",
+        "thinking_level": "minimal",
+    }
+    MODEL_CONFIG[f"{_key}-4k"] = {
+        "type": "image",
+        "model_name": "BELUGA",
+        "aspect_ratio": _aspect_enum,
+        "upsample": "UPSAMPLE_IMAGE_RESOLUTION_4K",
+        "thinking_level": "minimal",
+    }
+    MODEL_CONFIG[f"{_key}-8k"] = {
+        "type": "image",
+        "model_name": "BELUGA",
+        "aspect_ratio": _aspect_enum,
+        "upsample": "UPSAMPLE_IMAGE_RESOLUTION_E",
+        "thinking_level": "minimal",
+    }
 
 # Flow 编辑器工具模型标识（供 /v1/flow/images/* 与 /v1/models 识别）
 MODEL_CONFIG["gemini-flow-svg"] = {"type": "svg", "model_name": "FLOW_SVG"}
@@ -1208,6 +1290,52 @@ def _apply_veo_3_1_model_updates():
 _apply_veo_3_1_model_updates()
 
 
+def _is_active_flow_video_model_key(model_key: str) -> bool:
+    """Return True if an upstream Flow video model key is still active in Flow's catalog.
+
+    Verified against live Flow HTrJv MODEL_CONFIG (Dec 2026):
+    - Omni 1.2 Flash (`macaron_cookie_*`) replaced Omni 1.1 (`abra_*`), Veo 3.1 Fast, and Veo 3.1 Quality.
+    - Veo 3.1 Lite remains active for T2V/I2V/R2V/interpolation, without extend (`veo_3_1_extension_lite` is retired).
+    """
+    key = str(model_key or "").strip().lower()
+    if not key:
+        return False
+    if key.startswith("macaron_cookie"):
+        return True
+    if (
+        key.startswith("veo_3_1_")
+        and "lite" in key
+        and "extension" not in key
+        and "extend" not in key
+    ):
+        return True
+    return False
+
+
+def _mark_deprecated_flow_models() -> None:
+    """Mark retired Flow video models so /v1/models hides them and requests fail fast before token use."""
+    for cfg in MODEL_CONFIG.values():
+        if cfg.get("type") != "video":
+            continue
+        model_key = str(cfg.get("model_key") or "")
+        reference_model_key = str(cfg.get("reference_model_key") or "")
+        if _is_active_flow_video_model_key(model_key) and (
+            not reference_model_key
+            or _is_active_flow_video_model_key(reference_model_key)
+        ):
+            continue
+        cfg["listed"] = False
+        cfg["deprecated"] = True
+        cfg["replacement"] = (
+            "omni-1.2-flash-extend"
+            if cfg.get("video_type") == "extend"
+            else "omni-1.2-flash"
+        )
+
+
+_mark_deprecated_flow_models()
+
+
 def _known_video_model_keys() -> set[str]:
     return {
         cfg["model_key"]
@@ -1414,6 +1542,16 @@ class GenerationHandler:
     ) -> str:
         start_time = time.time()
         model_config = MODEL_CONFIG[model]
+        if model_config.get("deprecated"):
+            replacement = model_config.get("replacement") or "omni-1.2-flash"
+            error_msg = (
+                f"Model '{model}' has been deprecated by Google Flow "
+                f"(DEPRECATED_MODEL_KEY). Use '{replacement}' instead."
+            )
+            debug_logger.log_warning(f"[GEMINI VIDEO] {error_msg}")
+            exc = ValueError(error_msg)
+            exc.status_code = 410
+            raise exc
         ref_imgs = list(reference_images or [])
         frame_imgs = list(images or [])
         video_mode = "references" if ref_imgs else ("frames" if frame_imgs else "text")
@@ -1639,6 +1777,7 @@ class GenerationHandler:
                 ))
                 return f"operations/{operation_id}"
             except Exception as exc:
+                policy_refused = is_content_policy_error(exc)
                 submission_uncertain = any(
                     getattr(exc, flag, False) for flag in (
                         "submission_uncertain", "submission_unknown", "outcome_unknown",
@@ -1646,6 +1785,7 @@ class GenerationHandler:
                 )
                 can_fallback = (
                     not submission_uncertain
+                    and not policy_refused
                     and not isinstance(exc, ValueError)
                     and fallback_attempt < video_fallback_attempts
                 )
@@ -1660,7 +1800,11 @@ class GenerationHandler:
                 if can_fallback:
                     err_response["fallback_triggered"] = True
                 try:
-                    err_code = 503 if isinstance(exc, ValueError) else 502
+                    err_code = (
+                        400
+                        if policy_refused
+                        else (503 if isinstance(exc, ValueError) else 502)
+                    )
                     await self._log_request(
                         token_id=current_token_id,
                         operation=active_operation,
@@ -1675,9 +1819,10 @@ class GenerationHandler:
                 except Exception as log_err:
                     debug_logger.log_warning(f"[GEMINI VIDEO] 记录提交失败日志失败: {log_err}")
 
-                await self._mark_failed_account_cooldown(token, "video", exc)
-                if self._should_count_token_error(exc):
-                    await self.token_manager.record_error(current_token_id)
+                if not policy_refused:
+                    await self._mark_failed_account_cooldown(token, "video", exc)
+                    if self._should_count_token_error(exc):
+                        await self.token_manager.record_error(current_token_id)
 
                 last_error = exc
                 if not can_fallback:
@@ -1817,7 +1962,12 @@ class GenerationHandler:
                             )
                 elif status == "MEDIA_GENERATION_STATUS_FAILED" or status.startswith("MEDIA_GENERATION_STATUS_ERROR"):
                     error = (checked_operation.get("operation") or {}).get("error") or {}
+                    error_code = error.get("code") or ""
                     error_msg = error.get("message") or status
+                    policy_refused = (
+                        is_content_policy_error(error_code)
+                        or is_content_policy_error(error_msg)
+                    )
                     completed_at = time.time()
                     await self.db.update_task(
                         operation_id, status="failed", completed_at=completed_at,
@@ -1836,7 +1986,7 @@ class GenerationHandler:
                                 "operation_name": name,
                             },
                             response_data={"error": error_msg, "status": "failed"},
-                            status_code=500,
+                            status_code=400 if policy_refused else 500,
                             duration=duration,
                             status_text="failed",
                             progress=0,
@@ -1903,8 +2053,16 @@ class GenerationHandler:
         return {"name": name, "done": False}
 
     def _create_generation_result(self) -> Dict[str, Any]:
-        """????????????????"""
-        return dict(success=False, error_message=None, error_emitted=False)
+        """创建单次生成结果状态。"""
+        return dict(
+            success=False,
+            error_message=None,
+            error_emitted=False,
+            status_code=500,
+            error_code=None,
+            count_token_error=True,
+            error_cause=None,
+        )
 
     def _create_response_state(self) -> Dict[str, Any]:
         """为单次请求创建独立的响应状态，避免并发请求互相污染。"""
@@ -1914,12 +2072,63 @@ class GenerationHandler:
             "base_url": None,
         }
 
-    def _mark_generation_failed(self, generation_result: Optional[Dict[str, Any]], error_message: str):
-        """????????????????????"""
+    def _mark_generation_failed(
+        self,
+        generation_result: Optional[Dict[str, Any]],
+        error_message: str,
+        *,
+        status_code: int = 500,
+        error_code: Optional[str] = None,
+        cause: Optional[Exception] = None,
+        error_emitted: bool = True,
+    ):
+        """保存响应状态；轮询异常转成用户提示前，按原始异常判断错误归属。"""
         if isinstance(generation_result, dict):
-            generation_result["success"] = False
-            generation_result["error_message"] = error_message
-            generation_result["error_emitted"] = True
+            policy_refused = (
+                error_code == "content_policy_violation"
+                or is_content_policy_error(cause if cause is not None else error_message)
+                or is_content_policy_error(error_message)
+            )
+            effective_status = 400 if policy_refused else status_code
+            effective_error_code = (
+                "content_policy_violation" if policy_refused else error_code
+            )
+            generation_result.update(
+                success=False,
+                error_message=error_message,
+                error_emitted=error_emitted,
+                status_code=effective_status,
+                error_code=effective_error_code,
+                error_cause=cause,
+                count_token_error=(
+                    effective_status != 400
+                    and effective_error_code != "content_policy_violation"
+                    and not policy_refused
+                    and self._should_count_token_error(
+                        cause if cause is not None else error_message
+                    )
+                ),
+            )
+
+    def _generation_error_response(
+        self,
+        generation_result: Optional[Dict[str, Any]],
+        message: str,
+        status_code: int,
+        *,
+        error_code: Optional[str] = None,
+        cause: Optional[Exception] = None,
+    ) -> str:
+        self._mark_generation_failed(
+            generation_result,
+            message,
+            status_code=status_code,
+            error_code=error_code,
+            cause=cause,
+        )
+        return self._create_error_response(
+            message, status_code=status_code, error_code=error_code
+        )
 
     def _mark_generation_succeeded(self, generation_result: Optional[Dict[str, Any]]):
         """???????"""
@@ -2047,6 +2256,7 @@ class GenerationHandler:
         base_url_override: Optional[str] = None,
         video_media_id: Optional[str] = None,
         target_token_id: Optional[int] = None,
+        thinking_level: Optional[str] = None,
     ) -> AsyncGenerator:
         """统一生成入口
 
@@ -2084,6 +2294,21 @@ class GenerationHandler:
             return
 
         model_config = MODEL_CONFIG[model]
+        if model_config.get("deprecated"):
+            replacement = model_config.get("replacement") or "omni-1.2-flash"
+            error_msg = (
+                f"Model '{model}' has been deprecated by Google Flow "
+                f"(DEPRECATED_MODEL_KEY). Use '{replacement}' instead."
+            )
+            debug_logger.log_warning(f"[GENERATION] {error_msg}")
+            record_generation_result(
+                model_config["type"], "invalid", time.time() - start_time
+            )
+            yield self._create_error_response(
+                error_msg, status_code=410, error_code="model_deprecated"
+            )
+            return
+
         generation_type = model_config["type"]
         video_type_for_op = model_config.get("video_type", "")
         request_operation = "extend_video" if video_type_for_op == "extend" else f"generate_{generation_type}"
@@ -2097,19 +2322,21 @@ class GenerationHandler:
             request_payload["video_duration_seconds"] = model_config.get("reference_duration")
             request_payload["video_credit_cost"] = _estimate_video_credit_cost_for_log(model, model_config)
             video_fallback_attempts = 1
-            try:
-                generation_config = await self.db.get_generation_config()
-                video_fallback_attempts = max(0, int(getattr(generation_config, "video_fallback_attempts", 1)))
-            except Exception as exc:
-                debug_logger.log_warning(f"[GENERATION] 读取视频兜底配置失败，使用默认值 1: {exc}")
+            if self.db and hasattr(self.db, "get_generation_config"):
+                try:
+                    generation_config = await self.db.get_generation_config()
+                    video_fallback_attempts = max(0, int(getattr(generation_config, "video_fallback_attempts", 1)))
+                except Exception as exc:
+                    debug_logger.log_warning(f"[GENERATION] 读取视频兜底配置失败，使用默认值 1: {exc}")
             request_payload["video_fallback_attempts"] = video_fallback_attempts
         image_fallback_attempts = 1
         if generation_type == "image":
-            try:
-                generation_config = await self.db.get_generation_config()
-                image_fallback_attempts = max(0, int(getattr(generation_config, "image_fallback_attempts", 1)))
-            except Exception as exc:
-                debug_logger.log_warning(f"[GENERATION] 读取图片兜底配置失败，使用默认值 1: {exc}")
+            if self.db and hasattr(self.db, "get_generation_config"):
+                try:
+                    generation_config = await self.db.get_generation_config()
+                    image_fallback_attempts = max(0, int(getattr(generation_config, "image_fallback_attempts", 1)))
+                except Exception as exc:
+                    debug_logger.log_warning(f"[GENERATION] 读取图片兜底配置失败，使用默认值 1: {exc}")
             request_payload["image_fallback_attempts"] = image_fallback_attempts
         debug_logger.log_info(f"[GENERATION] 开始生成 - 模型: {model}, 类型: {generation_type}, Prompt: {prompt[:50]}...")
 
@@ -2248,7 +2475,11 @@ class GenerationHandler:
             # 4. 确保Project存在
             debug_logger.log_info(f"[GENERATION] 检查/创建Project...")
 
-            gen_cfg = await self.db.get_generation_config() if self.db else None
+            gen_cfg = (
+                await self.db.get_generation_config()
+                if (self.db and hasattr(self.db, "get_generation_config"))
+                else None
+            )
             auto_upscale = getattr(gen_cfg, "auto_upscale_enabled", True) if gen_cfg else True
 
             if not supports_model_for_tier(model, token.user_paygate_tier):
@@ -2309,10 +2540,19 @@ class GenerationHandler:
                             request_log_state=fallback_log_state or request_log_state,
                             pending_token_state=pending_token_state,
                             emit_error_response=fallback_attempt >= image_fallback_attempts,
+                            thinking_level=thinking_level,
                         ):
                             yield chunk
                     except Exception as attempt_error:
-                        generation_result["error_message"] = f"生成失败: {attempt_error}"
+                        policy_refused = is_content_policy_error(attempt_error)
+                        self._mark_generation_failed(
+                            generation_result,
+                            f"生成失败: {attempt_error}",
+                            status_code=400 if policy_refused else 500,
+                            error_code="content_policy_violation" if policy_refused else None,
+                            cause=attempt_error,
+                            error_emitted=False,
+                        )
                         generation_result["submission_uncertain"] = any(
                             getattr(attempt_error, flag, False) for flag in (
                                 "submission_uncertain", "submission_unknown", "outcome_unknown",
@@ -2325,6 +2565,7 @@ class GenerationHandler:
 
                     if fallback_log_state and not generation_result.get("success"):
                         fallback_error = generation_result.get("error_message") or "图片兜底生成失败"
+                        fallback_status = generation_result.get("status_code", 500)
                         await self._log_request(
                             current_token.id,
                             "图片兜底",
@@ -2340,7 +2581,7 @@ class GenerationHandler:
                                 "primary_token_id": primary_token_id,
                                 "primary_token_email": primary_token_email,
                             },
-                            500,
+                            fallback_status,
                             time.time() - fallback_log_state.get("started_at", start_time),
                             log_id=fallback_log_state.get("id"),
                             status_text="failed",
@@ -2376,19 +2617,53 @@ class GenerationHandler:
                         break
 
                     error_msg = generation_result.get("error_message") or "图片生成失败"
+                    error_cause = generation_result.get("error_cause")
+                    policy_refused = (
+                        generation_result.get("error_code") == "content_policy_violation"
+                        or is_content_policy_error(error_cause if error_cause is not None else error_msg)
+                        or is_content_policy_error(error_msg)
+                    )
                     attempted_tokens_info[-1]["error"] = self._normalize_error_message(error_msg, 240)
-                    await self._mark_failed_account_cooldown(current_token, "image", error_msg)
-                    if generation_result.get("submission_uncertain"):
-                        break
-                    if fallback_attempt >= image_fallback_attempts:
+                    if not policy_refused and generation_result.get("status_code") != 400:
+                        await self._mark_failed_account_cooldown(current_token, "image", error_cause or error_msg)
+                    if (
+                        policy_refused
+                        or generation_result.get("status_code") == 400
+                        or generation_result.get("error_emitted")
+                        or generation_result.get("submission_uncertain")
+                        or fallback_attempt >= image_fallback_attempts
+                    ):
                         break
 
-                    if self._should_count_token_error(Exception(error_msg)):
-                        await self.token_manager.record_error(current_token.id)
                     attempted_token_ids.add(current_token.id)
                     if pending_token_state.get("active") and self.load_balancer:
                         await self.load_balancer.release_pending(current_token.id, for_image_generation=True)
                         pending_token_state["active"] = False
+
+                    next_token = await self.load_balancer.select_token(
+                        for_image_generation=True,
+                        model=model,
+                        reserve=False,
+                        enforce_concurrency_filter=False,
+                        track_pending=True,
+                        exclude_token_ids=attempted_token_ids,
+                    )
+                    if not next_token or next_token.id in attempted_token_ids:
+                        if next_token and self.load_balancer:
+                            await self.load_balancer.release_pending(next_token.id, for_image_generation=True)
+                        await self._update_request_log_progress(
+                            request_log_state,
+                            token_id=primary_token_id,
+                            status_text="image_fallback_unavailable",
+                            progress=4,
+                            response_extra={"fallback_attempt": fallback_attempt + 1, "error": "没有其他可用账号"},
+                        )
+                        break
+
+                    if generation_result.get("count_token_error", True) and self._should_count_token_error(
+                        error_cause if error_cause is not None else error_msg
+                    ):
+                        await self.token_manager.record_error(current_token.id)
 
                     fallback_attempt += 1
                     # 不把前一个账号的打码 UA、代理和运行时 Cookie 带入备用账号。
@@ -2412,27 +2687,8 @@ class GenerationHandler:
                         yield self._create_stream_chunk(
                             f"⚠️ 当前账号生成失败，正在切换其他账号重试 ({fallback_attempt}/{image_fallback_attempts})...\n"
                         )
-                    next_token = await self.load_balancer.select_token(
-                        for_image_generation=True,
-                        model=model,
-                        reserve=False,
-                        enforce_concurrency_filter=False,
-                        track_pending=True,
-                        exclude_token_ids=attempted_token_ids,
-                    )
-                    if not next_token:
-                        await self._update_request_log_progress(
-                            request_log_state,
-                            token_id=primary_token_id,
-                            status_text="image_fallback_unavailable",
-                            progress=4,
-                            response_extra={"fallback_attempt": fallback_attempt, "error": "没有其他可用账号"},
-                        )
-                        generation_result["error_message"] = "图片兜底重试失败：没有其他可用账号"
-                        break
 
-                    current_token = next_token
-                    current_token = await self.token_manager.ensure_valid_token(current_token)
+                    current_token = await self.token_manager.ensure_valid_token(next_token)
                     if not current_token:
                         await self.load_balancer.release_pending(next_token.id, for_image_generation=True)
                         await self._update_request_log_progress(
@@ -2443,6 +2699,7 @@ class GenerationHandler:
                             response_extra={"fallback_attempt": fallback_attempt, "error": "备用账号 Token 无效"},
                         )
                         generation_result["error_message"] = "图片兜底重试失败：备用账号 Token 无效"
+                        generation_result["count_token_error"] = False
                         break
                     attempted_token_ids.add(current_token.id)
                     attempted_tokens_info.append({
@@ -2462,7 +2719,13 @@ class GenerationHandler:
                         if pending_token_state.get("active") and self.load_balancer:
                             await self.load_balancer.release_pending(current_token.id, for_image_generation=True)
                             pending_token_state["active"] = False
-                        generation_result["error_message"] = f"图片兜底账号项目初始化失败: {project_error}"
+                        self._mark_generation_failed(
+                            generation_result,
+                            f"图片兜底账号项目初始化失败: {project_error}",
+                            status_code=500,
+                            cause=project_error,
+                            error_emitted=False,
+                        )
                         await self._update_request_log_progress(
                             request_log_state,
                             token_id=primary_token_id,
@@ -2504,6 +2767,8 @@ class GenerationHandler:
                 attempted_token_ids = {primary_token_id}
                 fallback_attempt = 0
                 fallback_log_state = None
+                if target_token_id:
+                    video_fallback_attempts = 0
                 while True:
                     generation_result = self._create_generation_result()
                     response_state = self._create_response_state()
@@ -2521,7 +2786,15 @@ class GenerationHandler:
                         ):
                             yield chunk
                     except Exception as attempt_error:
-                        generation_result["error_message"] = f"生成失败: {attempt_error}"
+                        policy_refused = is_content_policy_error(attempt_error)
+                        self._mark_generation_failed(
+                            generation_result,
+                            f"生成失败: {attempt_error}",
+                            status_code=400 if policy_refused else 500,
+                            error_code="content_policy_violation" if policy_refused else None,
+                            cause=attempt_error,
+                            error_emitted=False,
+                        )
                         generation_result["submission_uncertain"] = any(
                             getattr(attempt_error, flag, False) for flag in (
                                 "submission_uncertain", "submission_unknown", "outcome_unknown",
@@ -2534,6 +2807,7 @@ class GenerationHandler:
 
                     if fallback_log_state and not generation_result.get("success"):
                         fallback_error = generation_result.get("error_message") or "视频兜底生成失败"
+                        fallback_status = generation_result.get("status_code", 500)
                         await self._log_request(
                             current_token.id,
                             "视频兜底",
@@ -2549,7 +2823,7 @@ class GenerationHandler:
                                 "primary_token_id": primary_token_id,
                                 "primary_token_email": primary_token_email,
                             },
-                            500,
+                            fallback_status,
                             time.time() - fallback_log_state.get("started_at", start_time),
                             log_id=fallback_log_state.get("id"),
                             status_text="failed",
@@ -2585,20 +2859,55 @@ class GenerationHandler:
                         break
 
                     error_msg = generation_result.get("error_message") or "视频生成失败"
+                    error_cause = generation_result.get("error_cause")
+                    policy_refused = (
+                        generation_result.get("error_code") == "content_policy_violation"
+                        or is_content_policy_error(error_cause if error_cause is not None else error_msg)
+                        or is_content_policy_error(error_msg)
+                    )
                     attempted_tokens_info[-1]["error"] = self._normalize_error_message(error_msg, 240)
-                    await self._mark_failed_account_cooldown(current_token, "video", error_msg)
-                    # 已创建任务或收到媒体结果后，不换号重提，避免重复生成和扣费。
-                    if generation_result.get("submission_uncertain") or response_state.get("generated_assets"):
-                        break
-                    if fallback_attempt >= video_fallback_attempts:
+                    if not policy_refused and generation_result.get("status_code") != 400:
+                        await self._mark_failed_account_cooldown(current_token, "video", error_cause or error_msg)
+                    # 已创建任务、已输出错误、客户端参数错误或内容策略拒绝时，不换号重提。
+                    if (
+                        policy_refused
+                        or generation_result.get("status_code") == 400
+                        or generation_result.get("error_emitted")
+                        or generation_result.get("submission_uncertain")
+                        or response_state.get("generated_assets")
+                        or fallback_attempt >= video_fallback_attempts
+                    ):
                         break
 
-                    if self._should_count_token_error(Exception(error_msg)):
-                        await self.token_manager.record_error(current_token.id)
                     attempted_token_ids.add(current_token.id)
                     if pending_token_state.get("active") and self.load_balancer:
                         await self.load_balancer.release_pending(current_token.id, for_video_generation=True)
                         pending_token_state["active"] = False
+
+                    next_token = await self.load_balancer.select_token(
+                        for_video_generation=True,
+                        model=model,
+                        reserve=False,
+                        enforce_concurrency_filter=False,
+                        track_pending=True,
+                        exclude_token_ids=attempted_token_ids,
+                    )
+                    if not next_token or next_token.id in attempted_token_ids:
+                        if next_token and self.load_balancer:
+                            await self.load_balancer.release_pending(next_token.id, for_video_generation=True)
+                        await self._update_request_log_progress(
+                            request_log_state,
+                            token_id=primary_token_id,
+                            status_text="video_fallback_unavailable",
+                            progress=4,
+                            response_extra={"fallback_attempt": fallback_attempt + 1, "error": "没有其他可用账号"},
+                        )
+                        break
+
+                    if generation_result.get("count_token_error", True) and self._should_count_token_error(
+                        error_cause if error_cause is not None else error_msg
+                    ):
+                        await self.token_manager.record_error(current_token.id)
 
                     fallback_attempt += 1
                     if hasattr(self.flow_client, "clear_request_fingerprint"):
@@ -2621,27 +2930,8 @@ class GenerationHandler:
                         yield self._create_stream_chunk(
                             f"⚠️ 当前账号视频生成失败，正在切换其他账号重试 ({fallback_attempt}/{video_fallback_attempts})...\n"
                         )
-                    next_token = await self.load_balancer.select_token(
-                        for_video_generation=True,
-                        model=model,
-                        reserve=False,
-                        enforce_concurrency_filter=False,
-                        track_pending=True,
-                        exclude_token_ids=attempted_token_ids,
-                    )
-                    if not next_token:
-                        await self._update_request_log_progress(
-                            request_log_state,
-                            token_id=primary_token_id,
-                            status_text="video_fallback_unavailable",
-                            progress=4,
-                            response_extra={"fallback_attempt": fallback_attempt, "error": "没有其他可用账号"},
-                        )
-                        generation_result["error_message"] = "视频兜底重试失败：没有其他可用账号"
-                        break
 
-                    current_token = next_token
-                    current_token = await self.token_manager.ensure_valid_token(current_token)
+                    current_token = await self.token_manager.ensure_valid_token(next_token)
                     if not current_token:
                         await self.load_balancer.release_pending(next_token.id, for_video_generation=True)
                         await self._update_request_log_progress(
@@ -2652,6 +2942,7 @@ class GenerationHandler:
                             response_extra={"fallback_attempt": fallback_attempt, "error": "备用账号 Token 无效"},
                         )
                         generation_result["error_message"] = "视频兜底重试失败：备用账号 Token 无效"
+                        generation_result["count_token_error"] = False
                         break
                     attempted_token_ids.add(current_token.id)
                     attempted_tokens_info.append({
@@ -2671,7 +2962,13 @@ class GenerationHandler:
                         if pending_token_state.get("active") and self.load_balancer:
                             await self.load_balancer.release_pending(current_token.id, for_video_generation=True)
                             pending_token_state["active"] = False
-                        generation_result["error_message"] = f"视频兜底账号项目初始化失败: {project_error}"
+                        self._mark_generation_failed(
+                            generation_result,
+                            f"视频兜底账号项目初始化失败: {project_error}",
+                            status_code=500,
+                            cause=project_error,
+                            error_emitted=False,
+                        )
                         await self._update_request_log_progress(
                             request_log_state,
                             token_id=primary_token_id,
@@ -2714,8 +3011,39 @@ class GenerationHandler:
             if not generation_result.get("success"):
                 error_msg = generation_result.get("error_message") or "生成未成功完成"
                 debug_logger.log_warning(f"[GENERATION] 生成未成功，不扣次数: {error_msg}")
-                if current_token and self._should_count_token_error(error_msg):
+                error_cause = generation_result.get("error_cause")
+                policy_refused = (
+                    generation_result.get("error_code") == "content_policy_violation"
+                    or is_content_policy_error(
+                        error_cause if error_cause is not None else error_msg
+                    )
+                    or is_content_policy_error(error_msg)
+                )
+                failure_status = (
+                    400
+                    if policy_refused
+                    else generation_result.get("status_code", 500)
+                )
+                failure_error_code = generation_result.get("error_code") or (
+                    "content_policy_violation"
+                    if policy_refused
+                    else "generation_failed"
+                )
+                should_record_error = (
+                    bool(current_token)
+                    and generation_result.get("count_token_error", True)
+                    and not policy_refused
+                    and failure_status != 400
+                    and self._should_count_token_error(
+                        error_cause if error_cause is not None else error_msg
+                    )
+                )
+                if should_record_error:
                     await self.token_manager.record_error(current_token.id)
+                elif current_token:
+                    debug_logger.log_info(
+                        f"[GENERATION] 跳过 token 错误计数: token_id={current_token.id}, status={failure_status}, reason={error_msg[:200]}"
+                    )
                 duration = time.time() - start_time
                 record_generation_result(generation_type, "failed", duration)
                 perf_trace["status"] = "failed"
@@ -2733,7 +3061,7 @@ class GenerationHandler:
                     request_operation,
                     request_payload,
                     final_error_body,
-                    500,
+                    failure_status,
                     duration,
                     log_id=request_log_state.get("id"),
                     status_text="failed",
@@ -2742,15 +3070,21 @@ class GenerationHandler:
                 if not generation_result.get("error_emitted"):
                     if stream:
                         yield self._create_stream_chunk(f"错误: {error_msg}\n")
-                    yield self._create_error_response(error_msg, status_code=500)
+                    yield self._create_error_response(
+                        error_msg,
+                        status_code=failure_status,
+                        error_code=failure_error_code,
+                    )
                 return
 
             is_video = (generation_type == "video")
             await self.token_manager.record_usage(current_token.id, is_video=is_video)
 
             # 重置错误计数 (请求成功时清空连续错误计数)
-            await self.token_manager.record_success(current_token.id)
-            self.load_balancer.clear_quota_cooldown(current_token.id, generation_type)
+            if hasattr(self.token_manager, "record_success"):
+                await self.token_manager.record_success(current_token.id)
+            if self.load_balancer and hasattr(self.load_balancer, "clear_quota_cooldown"):
+                self.load_balancer.clear_quota_cooldown(current_token.id, generation_type)
 
             debug_logger.log_info(f"[GENERATION] ✅ 生成成功完成")
 
@@ -2832,9 +3166,10 @@ class GenerationHandler:
         except Exception as e:
             error_msg = f"生成失败: {str(e)}"
             debug_logger.log_error(f"[GENERATION] 生成失败: {error_msg}")
+            policy_refused = is_content_policy_error(e)
             current_active_token = current_token if 'current_token' in locals() else token
             if current_active_token:
-                if self._should_count_token_error(e):
+                if not policy_refused and self._should_count_token_error(e):
                     await self.token_manager.record_error(current_active_token.id)
                 else:
                     debug_logger.log_info(
@@ -2842,6 +3177,12 @@ class GenerationHandler:
                     )
 
             # 先将最终失败状态落库，再返回错误响应，避免日志停在 102。
+            final_status_code = 400 if policy_refused else 500
+            final_error_code = (
+                "content_policy_violation"
+                if policy_refused
+                else "generation_failed"
+            )
             duration = time.time() - start_time
             record_generation_result(generation_type or "unknown", "failed", duration)
             perf_trace["status"] = "failed"
@@ -2853,7 +3194,7 @@ class GenerationHandler:
                 request_operation if generation_type else "generate_unknown",
                 request_payload if 'request_payload' in locals() else {"model": model},
                 {"error": error_msg, "performance": perf_trace},
-                500,
+                final_status_code,
                 duration,
                 log_id=request_log_state.get("id"),
                 status_text="failed",
@@ -2861,7 +3202,11 @@ class GenerationHandler:
             )
             if stream:
                 yield self._create_stream_chunk(f"错误: {error_msg}\n")
-            yield self._create_error_response(error_msg, status_code=500)
+            yield self._create_error_response(
+                error_msg,
+                status_code=final_status_code,
+                error_code=final_error_code,
+            )
         finally:
             active_tok = current_token if 'current_token' in locals() else token
             if pending_token_state.get("active") and active_tok and self.load_balancer:
@@ -2882,28 +3227,61 @@ class GenerationHandler:
 
     async def _mark_failed_account_cooldown(self, token, scope: str, error) -> None:
         """移植上游风控/配额降优先级策略，保留本地可配置兜底次数。"""
+        if not self.load_balancer:
+            return
         error_text = str(error).lower()
         if "public_error_unusual_activity" in error_text:
-            self.load_balancer.mark_risk_cooldown(token.id, scope)
+            if hasattr(self.load_balancer, "mark_risk_cooldown"):
+                self.load_balancer.mark_risk_cooldown(token.id, scope)
         elif "public_error_user_quota_reached" in error_text:
-            credits = token.credits
-            try:
-                credits = await self.token_manager.refresh_credits(token.id, raise_on_error=True)
-            except Exception as exc:
-                debug_logger.log_warning(f"[QUOTA] 刷新额度失败，保留已知余额: {exc}")
-            self.load_balancer.mark_quota_cooldown(token.id, scope, credits=credits)
+            credits = getattr(token, "credits", 0)
+            if hasattr(self.token_manager, "refresh_credits"):
+                try:
+                    credits = await self.token_manager.refresh_credits(token.id, raise_on_error=True)
+                except Exception as exc:
+                    debug_logger.log_warning(f"[QUOTA] 刷新额度失败，保留已知余额: {exc}")
+            if hasattr(self.load_balancer, "mark_quota_cooldown"):
+                self.load_balancer.mark_quota_cooldown(token.id, scope, credits=credits)
 
-    def _should_count_token_error(self, error: Exception) -> bool:
+    def _should_count_token_error(self, error: Any) -> bool:
         """判断失败是否应计入 token 连续错误。
 
-        reCAPTCHA 获取失败、验证码供应商错误、打码资源不足等问题通常不是账号本身异常；
+        reCAPTCHA 获取失败、验证码供应商错误、打码资源不足、代理传输波动、
+        内容安全策略拒绝或已接受生图的结果解析异常通常不是账号本身异常；
         若将其纳入连续错误，会在回归测试或代理波动时把 token 自动打成 inactive。
         """
+        image_result_err_cls = getattr(
+            _flow_current_module, "ImageResultError", ImageResultError
+        )
+        if isinstance(
+            error, (image_result_err_cls, ImageResultError, TimeoutError, ConnectionError)
+        ):
+            return False
+        if is_content_policy_error(error):
+            return False
+
         error_text = str(error or "").strip().lower()
         if not error_text:
             return True
 
+        # Flow 客户端会把部分底层网络异常包装为带错误码的文本。
+        if re.search(r"curl: \((?:5|6|7|28|35|52|56|60|97)\)", error_text):
+            return False
+
         non_token_fault_markers = (
+            "tunnel connection failed",
+            "connect tunnel failed",
+            "could not resolve host",
+            "could not resolve proxy",
+            "proxyerror",
+            "connection reset by peer",
+            "connection refused",
+            "empty reply from server",
+            "ssl_error_syscall",
+            "connection timed out",
+            "operation timed out",
+            "视频生成超时",
+            "视频状态查询超时",
             "failed to obtain recaptcha token",
             "recaptcha evaluation failed",
             "recaptcha 验证失败",
@@ -2916,8 +3294,10 @@ class GenerationHandler:
             "打码服务资源阻塞",
             "yescaptcha",
             "capsolver",
+            "2captcha",
             "capmonster",
             "ezcaptcha",
+            "deprecated_model_key",
             "public_error_unsafe_generation",
             "invalid argument",
             "invalid_argument",
@@ -2928,7 +3308,6 @@ class GenerationHandler:
             "uploadimage",
             "uploaduserimage",
             "failed to perform, curl",
-            "ssl_error_syscall",
         )
         if any(marker in error_text for marker in non_token_fault_markers):
             return False
@@ -2957,7 +3336,8 @@ class GenerationHandler:
         response_state: Optional[Dict[str, Any]] = None,
         request_log_state: Optional[Dict[str, Any]] = None,
         pending_token_state: Optional[Dict[str, bool]] = None,
-        emit_error_response: bool = True
+        emit_error_response: bool = True,
+        thinking_level: Optional[str] = None,
     ) -> AsyncGenerator:
         """处理图片生成 (同步返回)"""
 
@@ -3022,28 +3402,86 @@ class GenerationHandler:
                     progress=progress,
                 )
 
+            upsample_resolution = model_config.get("upsample")
             native_res_cfg = model_config.get("native_image_resolution")
-            can_native_2k = (native_res_cfg == "2k") and (
-                normalized_tier in (PAYGATE_TIER_ONE, PAYGATE_TIER_TWO)
+            supports_native_2k = bool(model_config.get("native_2k"))
+            tier_allows_native_2k = get_paygate_tier_rank(
+                normalized_tier
+            ) >= get_paygate_tier_rank(PAYGATE_TIER_ONE)
+            can_native_2k = (
+                supports_native_2k
+                and tier_allows_native_2k
+                and (
+                    upsample_resolution == "UPSAMPLE_IMAGE_RESOLUTION_2K"
+                    or native_res_cfg == "2k"
+                )
             )
-            effective_image_resolution = (
-                "2k" if can_native_2k else ("1k" if native_res_cfg else None)
+            effective_thinking_level = (
+                thinking_level
+                if thinking_level is not None
+                else model_config.get("thinking_level")
             )
+            fallback_image_resolution = "1k" if native_res_cfg else None
 
             generate_started_at = time.time()
-            result, generation_session_id, upstream_trace = await self.flow_client.generate_image(
-                at=token.at,
-                project_id=project_id,
-                prompt=prompt,
-                model_name=model_config["model_name"],
-                aspect_ratio=model_config["aspect_ratio"],
-                image_inputs=image_inputs,
-                token_id=token.id,
-                token_image_concurrency=token.image_concurrency,
-                progress_callback=_image_progress_callback,
-                thinking_level=model_config.get("thinking_level"),
-                image_resolution=effective_image_resolution,
-            )
+            native_2k_used = False
+            if can_native_2k:
+                try:
+                    result, generation_session_id, upstream_trace = await self.flow_client.generate_image(
+                        at=token.at,
+                        project_id=project_id,
+                        prompt=prompt,
+                        model_name=model_config["model_name"],
+                        aspect_ratio=model_config["aspect_ratio"],
+                        image_inputs=image_inputs,
+                        token_id=token.id,
+                        token_image_concurrency=token.image_concurrency,
+                        progress_callback=_image_progress_callback,
+                        thinking_level=effective_thinking_level,
+                        image_resolution="2k",
+                    )
+                    native_2k_used = True
+                except Exception as native_err:
+                    image_result_err_cls = getattr(
+                        _flow_current_module, "ImageResultError", ImageResultError
+                    )
+                    if (
+                        is_content_policy_error(native_err)
+                        or isinstance(native_err, (image_result_err_cls, ImageResultError))
+                        or getattr(native_err, "outcome_unknown", False)
+                        or getattr(native_err, "submission_uncertain", False)
+                    ):
+                        raise
+                    debug_logger.log_warning(
+                        f"[IMAGE] 原生 2K 生图失败，回退至标准 1K 生图流程: {native_err}"
+                    )
+                    result, generation_session_id, upstream_trace = await self.flow_client.generate_image(
+                        at=token.at,
+                        project_id=project_id,
+                        prompt=prompt,
+                        model_name=model_config["model_name"],
+                        aspect_ratio=model_config["aspect_ratio"],
+                        image_inputs=image_inputs,
+                        token_id=token.id,
+                        token_image_concurrency=token.image_concurrency,
+                        progress_callback=_image_progress_callback,
+                        thinking_level=effective_thinking_level,
+                        image_resolution=fallback_image_resolution,
+                    )
+            else:
+                result, generation_session_id, upstream_trace = await self.flow_client.generate_image(
+                    at=token.at,
+                    project_id=project_id,
+                    prompt=prompt,
+                    model_name=model_config["model_name"],
+                    aspect_ratio=model_config["aspect_ratio"],
+                    image_inputs=image_inputs,
+                    token_id=token.id,
+                    token_image_concurrency=token.image_concurrency,
+                    progress_callback=_image_progress_callback,
+                    thinking_level=effective_thinking_level,
+                    image_resolution=fallback_image_resolution,
+                )
             if image_trace is not None:
                 image_trace["generate_api_ms"] = int((time.time() - generate_started_at) * 1000)
                 image_trace["upstream_trace"] = upstream_trace
@@ -3062,11 +3500,17 @@ class GenerationHandler:
             # 提取URL和mediaId
             media = result.get("media", [])
             if not media:
-                self._mark_generation_failed(generation_result, "\u751f\u6210\u7ed3\u679c\u4e3a\u7a7a")
                 if emit_error_response:
-                    yield self._create_error_response("生成结果为空", status_code=502)
+                    yield self._generation_error_response(
+                        generation_result, "生成结果为空", 502
+                    )
                 else:
-                    generation_result["error_emitted"] = False
+                    self._mark_generation_failed(
+                        generation_result,
+                        "生成结果为空",
+                        status_code=502,
+                        error_emitted=False,
+                    )
                 return
 
             image_url = media[0]["image"]["generatedImage"]["fifeUrl"]
@@ -3077,8 +3521,7 @@ class GenerationHandler:
             }
 
             # 检查是否需要 upsample
-            upsample_resolution = model_config.get("upsample")
-            if can_native_2k and upsample_resolution == "UPSAMPLE_IMAGE_RESOLUTION_2K":
+            if native_2k_used and upsample_resolution == "UPSAMPLE_IMAGE_RESOLUTION_2K":
                 debug_logger.log_info("[IMAGE] Nano Banana 3 原生 2K 直出完成，跳过二次放大")
                 if stream:
                     yield self._create_stream_chunk("✅ Nano Banana 3 原生 2K 直出完成\n")
@@ -3092,7 +3535,11 @@ class GenerationHandler:
                 await self._update_request_log_progress(request_log_state, token_id=token.id, status_text=f"upsampling_{resolution_name.lower()}", progress=82)
 
                 # 读取超分配置
-                gen_cfg = await self.db.get_generation_config() if self.db else None
+                gen_cfg = (
+                    await self.db.get_generation_config()
+                    if (self.db and hasattr(self.db, "get_generation_config"))
+                    else None
+                )
                 auto_upscale = getattr(gen_cfg, "auto_upscale_enabled", True) if gen_cfg else True
                 engine = getattr(gen_cfg, "upscale_engine", "lanczos3") if gen_cfg else "lanczos3"
 
@@ -3120,7 +3567,7 @@ class GenerationHandler:
                     if is_ultra:
                         upstream_target_resolution = "UPSAMPLE_IMAGE_RESOLUTION_E"
                         need_local_super_res = False
-                    elif is_pro and can_native_2k:
+                    elif is_pro and native_2k_used:
                         upstream_target_resolution = None
                         need_local_super_res = True
                         super_res_scale = 4.0
@@ -3136,7 +3583,7 @@ class GenerationHandler:
                     if is_ultra:
                         upstream_target_resolution = "UPSAMPLE_IMAGE_RESOLUTION_4K"
                         need_local_super_res = False
-                    elif is_pro and can_native_2k:
+                    elif is_pro and native_2k_used:
                         upstream_target_resolution = None
                         need_local_super_res = True
                         super_res_scale = 2.0
@@ -3441,39 +3888,33 @@ class GenerationHandler:
             elif video_type == "omni":
                 if max_images is not None and image_count > max_images:
                     error_msg = f"Omni 模型最多支持 {max_images} 张参考图，当前提供了 {image_count} 张"
-                    if stream and emit_error_response:
+                    if stream:
                         yield self._create_stream_chunk(f"{error_msg}\n")
-                    self._mark_generation_failed(generation_result, error_msg)
-                    if emit_error_response:
-                        yield self._create_error_response(error_msg, status_code=400)
-                    else:
-                        generation_result["error_emitted"] = False
+                    yield self._generation_error_response(
+                        generation_result, error_msg, 400
+                    )
                     return
 
             # I2V: 首尾帧模型 - 需要1-2张图片
             elif video_type == "i2v":
                 if image_count < min_images or image_count > max_images:
                     error_msg = f"首尾帧模型需要 {min_images}-{max_images} 张图片，当前提供了 {image_count} 张"
-                    if stream and emit_error_response:
+                    if stream:
                         yield self._create_stream_chunk(f"{error_msg}\n")
-                    self._mark_generation_failed(generation_result, error_msg)
-                    if emit_error_response:
-                        yield self._create_error_response(error_msg, status_code=400)
-                    else:
-                        generation_result["error_emitted"] = False
+                    yield self._generation_error_response(
+                        generation_result, error_msg, 400
+                    )
                     return
 
             # R2V: 多图生成 - 当前上游协议最多 3 张参考图
             elif video_type == "r2v":
                 if max_images is not None and image_count > max_images:
                     error_msg = f"多图视频模型最多支持 {max_images} 张参考图，当前提供了 {image_count} 张"
-                    if stream and emit_error_response:
+                    if stream:
                         yield self._create_stream_chunk(f"{error_msg}\n")
-                    self._mark_generation_failed(generation_result, error_msg)
-                    if emit_error_response:
-                        yield self._create_error_response(error_msg, status_code=400)
-                    else:
-                        generation_result["error_emitted"] = False
+                    yield self._generation_error_response(
+                        generation_result, error_msg, 400
+                    )
                     return
 
             # ========== 上传图片 ==========
@@ -3665,13 +4106,11 @@ class GenerationHandler:
             elif video_type == "extend":
                 if not video_media_id:
                     error_msg = "视频续写需要提供源视频的 mediaGenerationId，请在 image_url 中传入 extend://VIDEO_MEDIA_ID"
-                    if stream and emit_error_response:
+                    if stream:
                         yield self._create_stream_chunk(f"{error_msg}\n")
-                    self._mark_generation_failed(generation_result, error_msg)
-                    if emit_error_response:
-                        yield self._create_error_response(error_msg, status_code=400)
-                    else:
-                        generation_result["error_emitted"] = False
+                    yield self._generation_error_response(
+                        generation_result, error_msg, 400
+                    )
                     return
 
                 debug_logger.log_info(f"[EXTEND] 续写视频: {video_media_id}")
@@ -3708,11 +4147,17 @@ class GenerationHandler:
             # 获取task_id和operations
             operations = result.get("operations", [])
             if not operations:
-                self._mark_generation_failed(generation_result, "生成任务创建失败")
                 if emit_error_response:
-                    yield self._create_error_response("生成任务创建失败", status_code=502)
+                    yield self._generation_error_response(
+                        generation_result, "生成任务创建失败", 502
+                    )
                 else:
-                    generation_result["error_emitted"] = False
+                    self._mark_generation_failed(
+                        generation_result,
+                        "生成任务创建失败",
+                        status_code=502,
+                        error_emitted=False,
+                    )
                 return
 
             operation = operations[0]
@@ -3853,8 +4298,21 @@ class GenerationHandler:
                             continue
 
                         await self._fail_video_task(checked_operations, error_msg)
-                        self._mark_generation_failed(generation_result, error_msg)
-                        yield self._create_error_response(error_msg, status_code=502)
+                        if emit_error_response:
+                            yield self._generation_error_response(
+                                generation_result,
+                                error_msg,
+                                502,
+                                cause=redirect_error,
+                            )
+                        else:
+                            self._mark_generation_failed(
+                                generation_result,
+                                error_msg,
+                                status_code=502,
+                                cause=redirect_error,
+                                error_emitted=False,
+                            )
                         return
 
                     video_url = resolved_video["video_url"]
@@ -3864,6 +4322,7 @@ class GenerationHandler:
                     metadata = resolved_video["metadata"]
                     video_info = resolved_video["video_info"]
 
+                    media_fetch_error = None
                     if not video_url:
                         media_name_for_fetch = (
                             operation.get("mediaName")
@@ -3893,6 +4352,7 @@ class GenerationHandler:
                                         "[VIDEO] get_media returned empty encodedVideo"
                                     )
                             except Exception as fetch_err:
+                                media_fetch_error = fetch_err
                                 debug_logger.log_error(
                                     f"[VIDEO] Failed to fetch video via get_media: {fetch_err}"
                                 )
@@ -3900,11 +4360,21 @@ class GenerationHandler:
                     if not video_url:
                         error_msg = "视频生成成功但未获取到媒体地址"
                         await self._fail_video_task(checked_operations, error_msg)
-                        self._mark_generation_failed(generation_result, error_msg)
                         if emit_error_response:
-                            yield self._create_error_response(error_msg, status_code=502)
+                            yield self._generation_error_response(
+                                generation_result,
+                                error_msg,
+                                502,
+                                cause=media_fetch_error,
+                            )
                         else:
-                            generation_result["error_emitted"] = False
+                            self._mark_generation_failed(
+                                generation_result,
+                                error_msg,
+                                status_code=502,
+                                cause=media_fetch_error,
+                                error_emitted=False,
+                            )
                         return
 
                     video_info["url"] = video_url
@@ -4077,7 +4547,7 @@ class GenerationHandler:
 
                 elif status == "MEDIA_GENERATION_STATUS_FAILED":
                     # 生成失败 - 提取错误信息
-                    error_info = operation.get("operation", {}).get("error", {})
+                    error_info = (operation.get("operation") or {}).get("error") or {}
                     error_code = error_info.get("code", "unknown")
                     error_message = error_info.get("message", "未知错误")
                     
@@ -4087,39 +4557,72 @@ class GenerationHandler:
                         f"{error_message} (code: {error_code})"
                     )
                     
-                    # 返回友好的错误消息，提示用户重试
-                    friendly_error = f"视频生成失败: {error_message}，请重试"
-                    self._mark_generation_failed(generation_result, friendly_error)
-                    if emit_error_response:
+                    is_content_policy = (
+                        is_content_policy_error(error_code)
+                        or is_content_policy_error(error_message)
+                    )
+                    if is_content_policy:
+                        friendly_error = f"视频生成失败: {error_message}"
+                        response_status = 400
+                        response_error_code = "content_policy_violation"
+                    else:
+                        # 返回友好的错误消息，提示用户重试
+                        friendly_error = f"视频生成失败: {error_message}，请重试"
+                        response_status = 502
+                        response_error_code = None
+                    if is_content_policy or emit_error_response:
                         if stream:
                             yield self._create_stream_chunk(f"错误: {friendly_error}\n")
-                        yield self._create_error_response(friendly_error, status_code=502)
+                        yield self._generation_error_response(
+                            generation_result,
+                            friendly_error,
+                            response_status,
+                            error_code=response_error_code,
+                        )
                     else:
-                        generation_result["error_emitted"] = False
+                        self._mark_generation_failed(
+                            generation_result,
+                            friendly_error,
+                            status_code=response_status,
+                            error_code=response_error_code,
+                            error_emitted=False,
+                        )
                     return
 
                 elif status.startswith("MEDIA_GENERATION_STATUS_ERROR"):
                     # ??????
                     error_msg = f"视频生成失败: {status}"
                     await self._fail_video_task(checked_operations, error_msg)
-                    self._mark_generation_failed(generation_result, error_msg)
                     if emit_error_response:
-                        yield self._create_error_response(error_msg, status_code=502)
+                        yield self._generation_error_response(
+                            generation_result, error_msg, 502
+                        )
                     else:
-                        generation_result["error_emitted"] = False
+                        self._mark_generation_failed(
+                            generation_result,
+                            error_msg,
+                            status_code=502,
+                            error_emitted=False,
+                        )
                     return
                     
                 elif status == "MEDIA_GENERATION_STATUS_ACTIVE" and attempt > 80:
                     # 如果持续4分钟（80次 * 3秒 = 240秒）依然是 ACTIVE 状态，则判定为卡死
                     error_msg = "视频生成超时 (上游卡顿超过4分钟，已自动取消)"
                     await self._fail_video_task(checked_operations, error_msg)
-                    self._mark_generation_failed(generation_result, error_msg)
                     if emit_error_response:
                         if stream:
                             yield self._create_stream_chunk(f"错误: {error_msg}\n")
-                        yield self._create_error_response(error_msg, status_code=504)
+                        yield self._generation_error_response(
+                            generation_result, error_msg, 504
+                        )
                     else:
-                        generation_result["error_emitted"] = False
+                        self._mark_generation_failed(
+                            generation_result,
+                            error_msg,
+                            status_code=504,
+                            error_emitted=False,
+                        )
                     return
 
             except Exception as e:
@@ -4129,13 +4632,20 @@ class GenerationHandler:
                 if consecutive_poll_errors >= max_consecutive_poll_errors:
                     error_msg = f"视频状态查询失败: {self._normalize_error_message(e)}"
                     await self._fail_video_task(operations, error_msg)
-                    self._mark_generation_failed(generation_result, error_msg)
                     if emit_error_response:
                         if stream:
                             yield self._create_stream_chunk(f"错误: {error_msg}\n")
-                        yield self._create_error_response(error_msg, status_code=502)
+                        yield self._generation_error_response(
+                            generation_result, error_msg, 502, cause=e
+                        )
                     else:
-                        generation_result["error_emitted"] = False
+                        self._mark_generation_failed(
+                            generation_result,
+                            error_msg,
+                            status_code=502,
+                            cause=e,
+                            error_emitted=False,
+                        )
                     return
                 continue
 
@@ -4145,11 +4655,18 @@ class GenerationHandler:
         else:
             error_msg = f"视频生成超时 (已轮询 {max_attempts} 次)"
         await self._fail_video_task(operations, error_msg)
-        self._mark_generation_failed(generation_result, error_msg)
         if emit_error_response:
-            yield self._create_error_response(error_msg, status_code=504)
+            yield self._generation_error_response(
+                generation_result, error_msg, 504, cause=last_poll_error
+            )
         else:
-            generation_result["error_emitted"] = False
+            self._mark_generation_failed(
+                generation_result,
+                error_msg,
+                status_code=504,
+                cause=last_poll_error,
+                error_emitted=False,
+            )
 
     # ========== 响应格式化 ==========
 
@@ -4221,7 +4738,13 @@ class GenerationHandler:
 
         return json.dumps(response, ensure_ascii=False)
 
-    def _create_error_response(self, error_message: str, status_code: int = 500) -> str:
+    def _create_error_response(
+        self,
+        error_message: str,
+        status_code: int = 500,
+        *,
+        error_code: Optional[str] = None,
+    ) -> str:
         """创建错误响应"""
         import json
 
@@ -4229,7 +4752,7 @@ class GenerationHandler:
             "error": {
                 "message": error_message,
                 "type": "server_error" if status_code >= 500 else "invalid_request_error",
-                "code": "generation_failed",
+                "code": str(error_code or "generation_failed"),
                 "status_code": status_code,
             }
         }
