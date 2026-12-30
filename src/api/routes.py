@@ -1,8 +1,13 @@
 """API routes for OpenAI-compatible and Gemini generateContent endpoints."""
 
+from contextlib import aclosing
 from dataclasses import dataclass
 from datetime import datetime, timezone, timedelta
+import asyncio
+import inspect
 import logging
+import math
+import os
 from typing import Any, Dict, List, Optional
 import base64
 import io
@@ -14,6 +19,7 @@ import zipfile
 from urllib.parse import urlparse
 from types import SimpleNamespace
 
+import anyio
 from curl_cffi.requests import AsyncSession
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, WebSocket, WebSocketDisconnect
 from fastapi.responses import JSONResponse, StreamingResponse
@@ -69,6 +75,7 @@ GEMINI_STATUS_MAP = {
     409: "ABORTED",
     410: "FAILED_PRECONDITION",
     429: "RESOURCE_EXHAUSTED",
+    499: "CANCELLED",
     500: "INTERNAL",
     502: "UNAVAILABLE",
     503: "UNAVAILABLE",
@@ -77,6 +84,62 @@ GEMINI_STATUS_MAP = {
 
 # Dependency injection will be set up in main.py
 generation_handler: GenerationHandler = None
+
+
+def _positive_interval(default: float, *names: str) -> float:
+    for name in names:
+        raw = os.getenv(name)
+        if raw:
+            try:
+                value = float(raw)
+            except ValueError:
+                continue
+            if math.isfinite(value) and value > 0:
+                return value
+    return default
+
+
+def _get_disconnect_check_interval() -> float:
+    return _positive_interval(
+        1.0,
+        "FLOW2API_DISCONNECT_CHECK_SECONDS",
+        "FLOW2API_NON_STREAM_DISCONNECT_CHECK_SECONDS",
+    )
+
+
+async def _cancel_and_await_task(task: asyncio.Task) -> None:
+    """Join the cancelled request before releasing it to the caller."""
+    if not task.done():
+        task.cancel()
+    with anyio.CancelScope(shield=True):
+        completion = asyncio.gather(task, return_exceptions=True)
+        try:
+            await asyncio.shield(completion)
+        except asyncio.CancelledError:
+            await completion
+            raise
+
+
+def _has_disconnect_checker(raw_request: Optional[Request]) -> bool:
+    return raw_request is not None and callable(
+        getattr(raw_request, "is_disconnected", None)
+    )
+
+
+async def _is_request_disconnected(raw_request: Optional[Request]) -> bool:
+    """Only an explicit disconnect should cancel an active generation."""
+    if raw_request is None:
+        return False
+    checker = getattr(raw_request, "is_disconnected", None)
+    if not callable(checker):
+        return False
+    try:
+        res = checker()
+        if inspect.isawaitable(res):
+            res = await res
+        return res is True
+    except Exception:
+        return False
 
 
 class PluginAccountImportRequest(BaseModel):
@@ -696,19 +759,54 @@ async def _collect_non_stream_result(
     base_url_override: Optional[str] = None,
     video_media_id: Optional[str] = None,
     target_token_id: Optional[int] = None,
+    raw_request: Optional[Request] = None,
 ) -> str:
     handler = _ensure_generation_handler()
     result = None
-    async for chunk in handler.handle_generation(
+
+    watch_disconnect = _has_disconnect_checker(raw_request)
+    if watch_disconnect and await _is_request_disconnected(raw_request):
+        raise HTTPException(status_code=499, detail="Client disconnected")
+
+    extra_kwargs: Dict[str, Any] = {}
+    if target_token_id is not None:
+        extra_kwargs["target_token_id"] = target_token_id
+
+    gen = handler.handle_generation(
         model=model,
         prompt=prompt,
         images=images if images else None,
         stream=False,
         base_url_override=base_url_override,
         video_media_id=video_media_id,
-        target_token_id=target_token_id,
-    ):
-        result = chunk
+        **extra_kwargs,
+    )
+
+    async def _consume():
+        last_chunk = None
+        try:
+            async for chunk in gen:
+                last_chunk = chunk
+        finally:
+            if hasattr(gen, "aclose"):
+                with anyio.CancelScope(shield=True):
+                    await gen.aclose()
+        return last_chunk
+
+    if not watch_disconnect:
+        result = await _consume()
+    else:
+        poll_interval = _get_disconnect_check_interval()
+        consumer = asyncio.create_task(_consume())
+        try:
+            while not consumer.done():
+                done, _ = await asyncio.wait({consumer}, timeout=poll_interval)
+                if not done and await _is_request_disconnected(raw_request):
+                    raise HTTPException(status_code=499, detail="Client disconnected")
+            result = consumer.result()
+        finally:
+            if not consumer.done():
+                await _cancel_and_await_task(consumer)
 
     if result is None:
         raise HTTPException(status_code=500, detail="Generation failed: No response")
@@ -786,6 +884,33 @@ def _build_gemini_error_response_from_handler(payload: Dict[str, Any]) -> JSONRe
         status_code=status_code,
         content=_build_gemini_error_payload(status_code, message),
     )
+
+
+class _ClosingStreamingResponse(StreamingResponse):
+    async def _send_stream(self, send) -> None:
+        async with aclosing(self.body_iterator):
+            await super().stream_response(send)
+
+    async def stream_response(self, send) -> None:
+        # ASGI 2.3 disconnects repeatedly cancel awaits inside Starlette's task
+        # group. Forward cancellation once and join the stream in its own context.
+        stream = asyncio.create_task(self._send_stream(send))
+        try:
+            await asyncio.shield(stream)
+        except asyncio.CancelledError:
+            stream.cancel()
+            with anyio.CancelScope(shield=True):
+                await stream
+            raise
+
+    async def __call__(self, scope, receive, send) -> None:
+        try:
+            await super().__call__(scope, receive, send)
+        finally:
+            # A disconnect can preempt the stream before its first instruction.
+            if hasattr(self.body_iterator, "aclose"):
+                with anyio.CancelScope(shield=True):
+                    await self.body_iterator.aclose()
 
 
 def _extract_openai_message_content(payload: Dict[str, Any]) -> str:
@@ -953,75 +1078,158 @@ async def _convert_openai_stream_chunk_to_gemini_event(
     return f"data: {json.dumps(chunk, ensure_ascii=False)}\n\n"
 
 
-async def _iterate_openai_stream(
+async def _iter_with_keepalive(
+    gen,
+    raw_request: Optional[Request] = None,
+    keepalive_interval: Optional[float] = None,
+    disconnect_check_interval: Optional[float] = None,
+    disconnect_state: Optional[Dict[str, bool]] = None,
+):
+    """Iterate an async generator while emitting SSE keepalives and respecting client disconnects."""
+    interval = keepalive_interval or _positive_interval(
+        15.0, "FLOW2API_SSE_KEEPALIVE_SECONDS"
+    )
+    check_interval = disconnect_check_interval or _get_disconnect_check_interval()
+    watch_disconnect = _has_disconnect_checker(raw_request)
+    loop = asyncio.get_running_loop()
+    next_item = loop.create_future()
+    advance = asyncio.Event()
+
+    # Keep generation and close in the same task. Wait for the client to take
+    # each item before requesting the next one, including the terminal event.
+    async def _produce():
+        try:
+            async for item in gen:
+                next_item.set_result(item)
+                await advance.wait()
+                advance.clear()
+        finally:
+            if hasattr(gen, "aclose"):
+                await gen.aclose()
+
+    producer = None
+    try:
+        while True:
+            if watch_disconnect and await _is_request_disconnected(raw_request):
+                if disconnect_state is not None:
+                    disconnect_state["disconnected"] = True
+                return
+            if producer is None:
+                producer = asyncio.create_task(_produce())
+                next_keepalive_at = loop.time() + interval
+            elif next_item is None:
+                next_item = loop.create_future()
+                advance.set()
+                next_keepalive_at = loop.time() + interval
+
+            remaining = max(0.0, next_keepalive_at - loop.time())
+            timeout = min(remaining, check_interval) if watch_disconnect else remaining
+            done, _ = await asyncio.wait(
+                {producer, next_item},
+                timeout=timeout,
+                return_when=asyncio.FIRST_COMPLETED,
+            )
+            if producer in done:
+                producer.result()
+                return
+            if next_item in done:
+                yield False, next_item.result()
+                next_item = None
+            elif loop.time() >= next_keepalive_at:
+                yield True, ": keepalive\n\n"
+                next_keepalive_at = loop.time() + interval
+    finally:
+        if producer is not None:
+            await _cancel_and_await_task(producer)
+
+
+def _open_generation_stream(
     normalized: NormalizedGenerationRequest,
     base_url_override: Optional[str] = None,
 ):
     handler = _ensure_generation_handler()
-    async for chunk in handler.handle_generation(
+    extra_kwargs: Dict[str, Any] = {}
+    if normalized.target_token_id is not None:
+        extra_kwargs["target_token_id"] = normalized.target_token_id
+    return handler.handle_generation(
         model=normalized.model,
         prompt=normalized.prompt,
         images=normalized.images if normalized.images else None,
         stream=True,
         base_url_override=base_url_override,
         video_media_id=normalized.video_media_id,
-        target_token_id=normalized.target_token_id,
+        **extra_kwargs,
+    )
+
+
+async def _iterate_openai_stream(
+    normalized: NormalizedGenerationRequest,
+    base_url_override: Optional[str] = None,
+    raw_request: Optional[Request] = None,
+):
+    gen = _open_generation_stream(normalized, base_url_override)
+    disconnect_state = {"disconnected": False}
+    async with aclosing(
+        _iter_with_keepalive(
+            gen, raw_request=raw_request, disconnect_state=disconnect_state
+        )
+    ) as keepalive_stream:
+        async for is_keepalive, chunk in keepalive_stream:
+            if is_keepalive:
+                yield chunk
+                continue
+            if chunk.startswith("data: "):
+                yield chunk
+                continue
+
+            payload = _parse_handler_result(chunk)
+            yield f"data: {json.dumps(payload, ensure_ascii=False)}\n\n"
+
+    if not disconnect_state["disconnected"] and not await _is_request_disconnected(
+        raw_request
     ):
-        if chunk.startswith("data: "):
-            yield chunk
-            continue
-
-        payload = _parse_handler_result(chunk)
-        yield f"data: {json.dumps(payload, ensure_ascii=False)}\n\n"
-
-    yield "data: [DONE]\n\n"
+        yield "data: [DONE]\n\n"
 
 
 async def _iterate_gemini_stream(
     normalized: NormalizedGenerationRequest,
     response_model: str,
     base_url_override: Optional[str] = None,
+    raw_request: Optional[Request] = None,
 ):
-    handler = _ensure_generation_handler()
-    async for chunk in handler.handle_generation(
-        model=normalized.model,
-        prompt=normalized.prompt,
-        images=normalized.images if normalized.images else None,
-        stream=True,
-        base_url_override=base_url_override,
-        video_media_id=normalized.video_media_id,
-    ):
-        if chunk.startswith("data: "):
-            payload_text = chunk[6:].strip()
-            if payload_text == "[DONE]":
-                continue
-            payload = _parse_handler_result(payload_text)
-            if "error" in payload:
-                yield (
-                    f"data: {json.dumps(_build_gemini_error_payload(_get_error_status_code(payload), payload['error'].get('message', 'Generation failed')), ensure_ascii=False)}\n\n"
+    async def _events():
+        gen = _open_generation_stream(normalized, base_url_override)
+        async with aclosing(gen):
+            async for chunk in gen:
+                if chunk.startswith("data: "):
+                    payload_text = chunk[6:].strip()
+                    if payload_text == "[DONE]":
+                        continue
+                    payload = _parse_handler_result(payload_text)
+                else:
+                    payload = _parse_handler_result(chunk)
+
+                if "error" in payload:
+                    error = _build_gemini_error_payload(
+                        _get_error_status_code(payload),
+                        payload["error"].get("message", "Generation failed"),
+                    )
+                    yield f"data: {json.dumps(error, ensure_ascii=False)}\n\n"
+                    return
+
+                event = await _convert_openai_stream_chunk_to_gemini_event(
+                    payload,
+                    response_model,
                 )
-                return
+                if event:
+                    yield event
 
-            event = await _convert_openai_stream_chunk_to_gemini_event(
-                payload,
-                response_model,
-            )
-            if event:
-                yield event
-            continue
-
-        payload = _parse_handler_result(chunk)
-        if "error" in payload:
-            yield (
-                f"data: {json.dumps(_build_gemini_error_payload(_get_error_status_code(payload), payload['error'].get('message', 'Generation failed')), ensure_ascii=False)}\n\n"
-            )
-            return
-
-        event = await _convert_openai_stream_chunk_to_gemini_event(
-            payload,
-            response_model,
-        )
-        if event:
+    # Materializing Gemini image parts may require downloads. Include that
+    # work in the heartbeat and disconnect window, not just generation.
+    async with aclosing(
+        _iter_with_keepalive(_events(), raw_request=raw_request)
+    ) as stream:
+        async for _, event in stream:
             yield event
 
 
@@ -1564,8 +1772,12 @@ async def create_chat_completion(
         request_base_url = _get_request_base_url(raw_request)
 
         if request.stream:
-            return StreamingResponse(
-                _iterate_openai_stream(normalized, base_url_override=request_base_url),
+            return _ClosingStreamingResponse(
+                _iterate_openai_stream(
+                    normalized,
+                    base_url_override=request_base_url,
+                    raw_request=raw_request,
+                ),
                 media_type="text/event-stream",
                 headers={
                     "Cache-Control": "no-cache",
@@ -1583,6 +1795,7 @@ async def create_chat_completion(
                     base_url_override=request_base_url,
                     video_media_id=normalized.video_media_id,
                     target_token_id=normalized.target_token_id,
+                    raw_request=raw_request,
                 )
             )
         )
@@ -1617,6 +1830,11 @@ async def generate_content(
 
         request_base_url = _get_request_base_url(raw_request)
 
+        if _has_disconnect_checker(raw_request) and await _is_request_disconnected(
+            raw_request
+        ):
+            raise HTTPException(status_code=499, detail="Client disconnected")
+
         from ..services.local_video_ops import stream_json_with_keepalive
 
         async def _run_generate_content():
@@ -1630,6 +1848,7 @@ async def generate_content(
                             base_url_override=request_base_url,
                             video_media_id=normalized.video_media_id,
                             target_token_id=normalized.target_token_id,
+                            raw_request=raw_request,
                         )
                     )
                 )
@@ -1641,7 +1860,7 @@ async def generate_content(
             except Exception as exc:
                 return _build_gemini_error_payload(500, str(exc))
 
-        return StreamingResponse(
+        return _ClosingStreamingResponse(
             stream_json_with_keepalive(_run_generate_content),
             media_type="application/json",
             headers={
@@ -1687,8 +1906,13 @@ async def stream_generate_content(
 
         request_base_url = _get_request_base_url(raw_request)
 
-        return StreamingResponse(
-            _iterate_gemini_stream(normalized, normalized.model, request_base_url),
+        return _ClosingStreamingResponse(
+            _iterate_gemini_stream(
+                normalized,
+                normalized.model,
+                request_base_url,
+                raw_request=raw_request,
+            ),
             media_type="text/event-stream",
             headers={
                 "Cache-Control": "no-cache",
