@@ -29,6 +29,7 @@ from ..core.account_tiers import (
     normalize_user_paygate_tier,
     supports_model_for_tier,
 )
+from ..core.model_catalog import mark_runtime_model_deprecated
 from . import flow_current as _flow_current_module
 from .file_cache import FileCache
 from .flow_cookies import FlowCookieJar
@@ -2005,6 +2006,16 @@ class GenerationHandler:
                 return f"operations/{operation_id}"
             except Exception as exc:
                 policy_refused = is_content_policy_error(exc)
+                model_deprecated = (
+                    getattr(exc, "status_code", None) == 410
+                    or "deprecated_model_key" in str(exc).lower()
+                )
+                if model_deprecated:
+                    mark_runtime_model_deprecated(model)
+                    try:
+                        setattr(exc, "status_code", 410)
+                    except Exception:
+                        pass
                 submission_uncertain = any(
                     getattr(exc, flag, False) for flag in (
                         "submission_uncertain", "submission_unknown", "outcome_unknown",
@@ -2013,6 +2024,7 @@ class GenerationHandler:
                 can_fallback = (
                     not submission_uncertain
                     and not policy_refused
+                    and not model_deprecated
                     and not isinstance(exc, ValueError)
                     and fallback_attempt < video_fallback_attempts
                 )
@@ -2028,9 +2040,13 @@ class GenerationHandler:
                     err_response["fallback_triggered"] = True
                 try:
                     err_code = (
-                        400
-                        if policy_refused
-                        else (503 if isinstance(exc, ValueError) else 502)
+                        410
+                        if model_deprecated
+                        else (
+                            400
+                            if policy_refused
+                            else (503 if isinstance(exc, ValueError) else 502)
+                        )
                     )
                     await self._log_request(
                         token_id=current_token_id,
@@ -2046,7 +2062,7 @@ class GenerationHandler:
                 except Exception as log_err:
                     debug_logger.log_warning(f"[GEMINI VIDEO] 记录提交失败日志失败: {log_err}")
 
-                if not policy_refused:
+                if not policy_refused and not model_deprecated:
                     await self._mark_failed_account_cooldown(token, "video", exc, model=model)
                     if self._should_count_token_error(exc):
                         await self.token_manager.record_error(current_token_id)
@@ -2204,6 +2220,12 @@ class GenerationHandler:
                     error = (checked_operation.get("operation") or {}).get("error") or {}
                     error_code = error.get("code") or ""
                     error_msg = error.get("message") or status
+                    model_deprecated = (
+                        "deprecated_model_key" in str(error_code).lower()
+                        or "deprecated_model_key" in str(error_msg).lower()
+                    )
+                    if model_deprecated:
+                        mark_runtime_model_deprecated(task.model)
                     policy_refused = (
                         is_content_policy_error(error_code)
                         or is_content_policy_error(error_msg)
@@ -2226,7 +2248,7 @@ class GenerationHandler:
                                 "operation_name": name,
                             },
                             response_data={"error": error_msg, "status": "failed"},
-                            status_code=400 if policy_refused else 500,
+                            status_code=410 if model_deprecated else (400 if policy_refused else 500),
                             duration=duration,
                             status_text="failed",
                             progress=0,
@@ -2251,7 +2273,13 @@ class GenerationHandler:
                 await self.db.update_task(operation_id, result_urls=[f"/tmp/{filename}"])
                 task = await self.db.get_task(operation_id)
         if task.status == "failed":
-            return {"name": name, "done": True, "error": {"code": 500, "message": task.error_message or "Video generation failed"}}
+            failed_msg = task.error_message or "Video generation failed"
+            failed_code = (
+                410
+                if "deprecated_model_key" in failed_msg.lower()
+                else (400 if is_content_policy_error(failed_msg) else 500)
+            )
+            return {"name": name, "done": True, "error": {"code": failed_code, "message": failed_msg}}
         if task.status == "completed" and task.result_urls:
             request_log_id = request_log_id or getattr(task, "request_log_id", None)
             if request_log_id:
@@ -3206,11 +3234,25 @@ class GenerationHandler:
                     continue
 
                 # 先将最终失败状态落库，再返回错误响应，避免日志停在 102。
-                final_status_code = 400 if policy_refused else 500
+                model_deprecated = (
+                    getattr(e, "status_code", None) == 410
+                    or "deprecated_model_key" in str(e).lower()
+                )
+                if model_deprecated:
+                    mark_runtime_model_deprecated(model)
+                final_status_code = (
+                    410
+                    if model_deprecated
+                    else (400 if policy_refused else 500)
+                )
                 final_error_code = (
-                    "content_policy_violation"
-                    if policy_refused
-                    else "generation_failed"
+                    "model_deprecated"
+                    if model_deprecated
+                    else (
+                        "content_policy_violation"
+                        if policy_refused
+                        else "generation_failed"
+                    )
                 )
                 await _run_shielded_cleanup(
                     _finalize_failure(
@@ -3219,6 +3261,7 @@ class GenerationHandler:
                         count_error=(
                             token is not None
                             and not policy_refused
+                            and not model_deprecated
                             and self._should_count_token_error(e)
                         ),
                     )

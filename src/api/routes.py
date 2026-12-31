@@ -25,8 +25,10 @@ from fastapi import APIRouter, Depends, HTTPException, Query, Request, WebSocket
 from fastapi.responses import JSONResponse, StreamingResponse
 from pydantic import BaseModel
 
+from ..core.account_tiers import get_paygate_tier_rank
 from ..core.auth import AuthManager, verify_api_key_flexible
 from ..core.logger import debug_logger
+from ..core.model_catalog import build_structured_model_catalog, is_runtime_model_deprecated
 from ..core.model_resolver import get_base_model_aliases, get_friendly_model_aliases, resolve_model_name
 from ..core.models import (
     ChatCompletionRequest,
@@ -243,7 +245,7 @@ def _lookup_model_config(model: str) -> Optional[Dict[str, Any]]:
 
 
 def _is_deprecated_model(model: str) -> bool:
-    return _is_model_config_deprecated(_lookup_model_config(model))
+    return is_runtime_model_deprecated(model) or _is_model_config_deprecated(_lookup_model_config(model))
 
 
 def _get_openai_model_catalog() -> List[Dict[str, str]]:
@@ -848,6 +850,11 @@ def _build_gemini_error_payload(status_code: int, message: str) -> Dict[str, Any
 
 
 def _get_deprecated_model_error(model: str) -> Optional[str]:
+    if is_runtime_model_deprecated(model):
+        return (
+            f"Model '{model}' has been deprecated by Google Flow "
+            "(DEPRECATED_MODEL_KEY) and is temporarily disabled."
+        )
     cfg = _lookup_model_config(model)
     if cfg and _is_model_config_deprecated(cfg):
         replacement = cfg.get("replacement") or (
@@ -1509,6 +1516,34 @@ async def list_models(api_key: str = Depends(verify_api_key_flexible)):
             for model in _get_openai_model_catalog()
         ],
     }
+
+
+@router.get("/v1/models/catalog")
+async def get_model_catalog(api_key: str = Depends(verify_api_key_flexible)):
+    """Structured active model catalog derived from MODEL_CONFIG, live account tiers, and runtime 410 state."""
+    max_tier: Optional[str] = None
+    active_accounts = 0
+    handler = generation_handler
+    db = getattr(handler, "db", None) if handler is not None else None
+    if db is not None and hasattr(db, "get_all_tokens"):
+        try:
+            tokens = await db.get_all_tokens()
+            best_rank = -1
+            for token in tokens or []:
+                if not getattr(token, "is_active", False):
+                    continue
+                active_accounts += 1
+                tier = getattr(token, "user_paygate_tier", None)
+                rank = get_paygate_tier_rank(tier)
+                if rank > best_rank:
+                    best_rank = rank
+                    max_tier = tier or "PAYGATE_TIER_NOT_PAID"
+        except Exception as exc:
+            debug_logger.log_warning(f"[CATALOG] 读取活跃账号等级失败，回退默认等级: {exc}")
+    return build_structured_model_catalog(
+        max_paygate_tier=max_tier,
+        active_accounts=active_accounts,
+    )
 
 
 @router.get("/v1beta/models")
