@@ -1,8 +1,13 @@
 """API routes for OpenAI-compatible and Gemini generateContent endpoints."""
 
+from contextlib import aclosing
 from dataclasses import dataclass
 from datetime import datetime, timezone, timedelta
+import asyncio
+import inspect
 import logging
+import math
+import os
 from typing import Any, Dict, List, Optional
 import base64
 import io
@@ -14,6 +19,7 @@ import zipfile
 from urllib.parse import urlparse
 from types import SimpleNamespace
 
+import anyio
 from curl_cffi.requests import AsyncSession
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, WebSocket, WebSocketDisconnect
 from fastapi.responses import JSONResponse, StreamingResponse
@@ -67,7 +73,9 @@ GEMINI_STATUS_MAP = {
     403: "PERMISSION_DENIED",
     404: "NOT_FOUND",
     409: "ABORTED",
+    410: "FAILED_PRECONDITION",
     429: "RESOURCE_EXHAUSTED",
+    499: "CANCELLED",
     500: "INTERNAL",
     502: "UNAVAILABLE",
     503: "UNAVAILABLE",
@@ -76,6 +84,62 @@ GEMINI_STATUS_MAP = {
 
 # Dependency injection will be set up in main.py
 generation_handler: GenerationHandler = None
+
+
+def _positive_interval(default: float, *names: str) -> float:
+    for name in names:
+        raw = os.getenv(name)
+        if raw:
+            try:
+                value = float(raw)
+            except ValueError:
+                continue
+            if math.isfinite(value) and value > 0:
+                return value
+    return default
+
+
+def _get_disconnect_check_interval() -> float:
+    return _positive_interval(
+        1.0,
+        "FLOW2API_DISCONNECT_CHECK_SECONDS",
+        "FLOW2API_NON_STREAM_DISCONNECT_CHECK_SECONDS",
+    )
+
+
+async def _cancel_and_await_task(task: asyncio.Task) -> None:
+    """Join the cancelled request before releasing it to the caller."""
+    if not task.done():
+        task.cancel()
+    with anyio.CancelScope(shield=True):
+        completion = asyncio.gather(task, return_exceptions=True)
+        try:
+            await asyncio.shield(completion)
+        except asyncio.CancelledError:
+            await completion
+            raise
+
+
+def _has_disconnect_checker(raw_request: Optional[Request]) -> bool:
+    return raw_request is not None and callable(
+        getattr(raw_request, "is_disconnected", None)
+    )
+
+
+async def _is_request_disconnected(raw_request: Optional[Request]) -> bool:
+    """Only an explicit disconnect should cancel an active generation."""
+    if raw_request is None:
+        return False
+    checker = getattr(raw_request, "is_disconnected", None)
+    if not callable(checker):
+        return False
+    try:
+        res = checker()
+        if inspect.isawaitable(res):
+            res = await res
+        return res is True
+    except Exception:
+        return False
 
 
 class PluginAccountImportRequest(BaseModel):
@@ -119,11 +183,67 @@ def _ensure_generation_handler() -> GenerationHandler:
 def _build_model_description(model_config: Dict[str, Any]) -> str:
     """Build a human-readable description for model listing endpoints."""
     description = f"{model_config['type'].capitalize()} generation"
-    if model_config["type"] == "image":
-        description += f" - {model_config['model_name']}"
-    else:
-        description += f" - {model_config['model_key']}"
+    detail = (
+        model_config.get("model_name")
+        if model_config.get("type") == "image"
+        else model_config.get("model_key") or model_config.get("model_name")
+    )
+    if detail:
+        description += f" - {detail}"
     return description
+
+
+def _fallback_is_active_flow_video_model_key(model_key: str) -> bool:
+    """Fallback mirror of generation_handler._is_active_flow_video_model_key."""
+    key = str(model_key or "").strip().lower()
+    if not key:
+        return False
+    if key.startswith("macaron_cookie"):
+        return True
+    if (
+        key.startswith("veo_3_1_")
+        and "lite" in key
+        and "extension" not in key
+        and "extend" not in key
+    ):
+        return True
+    return False
+
+
+def _is_model_config_deprecated(cfg: Optional[Dict[str, Any]]) -> bool:
+    if not cfg:
+        return False
+    if "deprecated" in cfg:
+        return bool(cfg.get("deprecated"))
+    if cfg.get("type") != "video":
+        return False
+    from ..services import generation_handler as generation_handler_module
+
+    is_active_fn = getattr(
+        generation_handler_module,
+        "_is_active_flow_video_model_key",
+        _fallback_is_active_flow_video_model_key,
+    )
+    model_key = str(cfg.get("model_key") or "")
+    reference_model_key = str(cfg.get("reference_model_key") or "")
+    return not (
+        is_active_fn(model_key)
+        and (not reference_model_key or is_active_fn(reference_model_key))
+    )
+
+
+def _lookup_model_config(model: str) -> Optional[Dict[str, Any]]:
+    cfg = MODEL_CONFIG.get(model)
+    if cfg is not None:
+        return cfg
+    resolved = resolve_model_name(model, model_config=MODEL_CONFIG)
+    if resolved and resolved != model:
+        return MODEL_CONFIG.get(resolved)
+    return None
+
+
+def _is_deprecated_model(model: str) -> bool:
+    return _is_model_config_deprecated(_lookup_model_config(model))
 
 
 def _get_openai_model_catalog() -> List[Dict[str, str]]:
@@ -134,6 +254,7 @@ def _get_openai_model_catalog() -> List[Dict[str, str]]:
             "description": description,
         }
         for model_id, description in get_friendly_model_aliases().items()
+        if not _is_deprecated_model(model_id)
     ]
 
 
@@ -145,19 +266,30 @@ def _get_internal_openai_model_catalog() -> List[Dict[str, str]]:
             "description": _build_model_description(model_config),
         }
         for model_id, model_config in MODEL_CONFIG.items()
+        if model_config.get("listed", True) and not _is_model_config_deprecated(model_config)
     ]
 
 
 def _get_gemini_model_catalog() -> Dict[str, str]:
     """Collect Gemini-compatible model metadata for /models endpoints."""
-    return dict(get_friendly_model_aliases())
+    return {
+        model_id: description
+        for model_id, description in get_friendly_model_aliases().items()
+        if not _is_deprecated_model(model_id)
+    }
 
 
 def _get_internal_gemini_model_catalog() -> Dict[str, str]:
     """Collect full Gemini-compatible model metadata including internal long IDs."""
-    catalog: Dict[str, str] = dict(get_base_model_aliases())
+    catalog: Dict[str, str] = {
+        model_id: description
+        for model_id, description in get_base_model_aliases().items()
+        if not _is_deprecated_model(model_id)
+    }
 
     for model_id, model_config in MODEL_CONFIG.items():
+        if not model_config.get("listed", True) or _is_model_config_deprecated(model_config):
+            continue
         catalog.setdefault(model_id, _build_model_description(model_config))
 
     return catalog
@@ -272,6 +404,56 @@ async def retrieve_image_data(url: str) -> Optional[bytes]:
     return None
 
 
+def _redact_uri_fallback(cleaned: str) -> str:
+    """Conservatively redact userinfo, query, and fragment when urlparse fails."""
+    scheme, rest = cleaned.split("://", 1)
+    no_fragment = rest.split("#", 1)[0]
+    has_query = "?" in no_fragment
+    before_query = no_fragment.split("?", 1)[0]
+    if "/" in before_query:
+        authority, path = before_query.split("/", 1)
+        path = f"/{path}"
+    else:
+        authority, path = before_query, ""
+    if "@" in authority:
+        authority = authority.rsplit("@", 1)[1]
+    rebuilt = f"{scheme}://{authority}{path}"
+    if has_query:
+        rebuilt = f"{rebuilt}?<redacted>"
+    return rebuilt
+
+
+def _format_untrusted_uri_for_error(uri: str, max_len: int = 160) -> str:
+    """Sanitize and bound untrusted URI strings before echoing them in HTTP 400 details."""
+    cleaned = re.sub(r"[\x00-\x1f\x7f]+", " ", str(uri)).strip()
+    lowered = cleaned.lower()
+    if "://" in cleaned and not lowered.startswith("data:"):
+        try:
+            parsed = urlparse(cleaned)
+            host = parsed.hostname or ""
+        except ValueError:
+            cleaned = _redact_uri_fallback(cleaned)
+        else:
+            if parsed.scheme:
+                if ":" in host and not host.startswith("["):
+                    host = f"[{host}]"
+                try:
+                    port = parsed.port
+                except ValueError:
+                    port = None
+                netloc = f"{host}:{port}" if port is not None else host
+                rebuilt = f"{parsed.scheme}://{netloc}{parsed.path}"
+                if parsed.query:
+                    rebuilt = f"{rebuilt}?<redacted>"
+                cleaned = rebuilt
+            else:
+                cleaned = _redact_uri_fallback(cleaned)
+
+    if len(cleaned) > max_len:
+        return f"{cleaned[:max_len]}... (truncated, {len(uri)} chars total)"
+    return cleaned
+
+
 async def _load_image_bytes_from_uri(uri: str) -> bytes:
     if not uri:
         raise HTTPException(status_code=400, detail="Image URI cannot be empty")
@@ -284,9 +466,11 @@ async def _load_image_bytes_from_uri(uri: str) -> bytes:
         image_bytes = await retrieve_image_data(uri)
         if image_bytes:
             return image_bytes
-        raise HTTPException(status_code=400, detail=f"Failed to load image from {uri}")
+        safe_uri = _format_untrusted_uri_for_error(uri)
+        raise HTTPException(status_code=400, detail=f"Failed to load image from {safe_uri}")
 
-    raise HTTPException(status_code=400, detail=f"Unsupported image URI: {uri}")
+    safe_uri = _format_untrusted_uri_for_error(uri)
+    raise HTTPException(status_code=400, detail=f"Unsupported image URI: {safe_uri}")
 
 
 def _coerce_gemini_contents(raw_contents: Optional[List[Any]]) -> List[GeminiContent]:
@@ -575,19 +759,54 @@ async def _collect_non_stream_result(
     base_url_override: Optional[str] = None,
     video_media_id: Optional[str] = None,
     target_token_id: Optional[int] = None,
+    raw_request: Optional[Request] = None,
 ) -> str:
     handler = _ensure_generation_handler()
     result = None
-    async for chunk in handler.handle_generation(
+
+    watch_disconnect = _has_disconnect_checker(raw_request)
+    if watch_disconnect and await _is_request_disconnected(raw_request):
+        raise HTTPException(status_code=499, detail="Client disconnected")
+
+    extra_kwargs: Dict[str, Any] = {}
+    if target_token_id is not None:
+        extra_kwargs["target_token_id"] = target_token_id
+
+    gen = handler.handle_generation(
         model=model,
         prompt=prompt,
         images=images if images else None,
         stream=False,
         base_url_override=base_url_override,
         video_media_id=video_media_id,
-        target_token_id=target_token_id,
-    ):
-        result = chunk
+        **extra_kwargs,
+    )
+
+    async def _consume():
+        last_chunk = None
+        try:
+            async for chunk in gen:
+                last_chunk = chunk
+        finally:
+            if hasattr(gen, "aclose"):
+                with anyio.CancelScope(shield=True):
+                    await gen.aclose()
+        return last_chunk
+
+    if not watch_disconnect:
+        result = await _consume()
+    else:
+        poll_interval = _get_disconnect_check_interval()
+        consumer = asyncio.create_task(_consume())
+        try:
+            while not consumer.done():
+                done, _ = await asyncio.wait({consumer}, timeout=poll_interval)
+                if not done and await _is_request_disconnected(raw_request):
+                    raise HTTPException(status_code=499, detail="Client disconnected")
+            result = consumer.result()
+        finally:
+            if not consumer.done():
+                await _cancel_and_await_task(consumer)
 
     if result is None:
         raise HTTPException(status_code=500, detail="Generation failed: No response")
@@ -628,6 +847,35 @@ def _build_gemini_error_payload(status_code: int, message: str) -> Dict[str, Any
     }
 
 
+def _get_deprecated_model_error(model: str) -> Optional[str]:
+    cfg = _lookup_model_config(model)
+    if cfg and _is_model_config_deprecated(cfg):
+        replacement = cfg.get("replacement") or (
+            "omni-1.2-flash-extend"
+            if cfg.get("video_type") == "extend"
+            else "omni-1.2-flash"
+        )
+        return (
+            f"Model '{model}' has been deprecated by Google Flow "
+            f"(DEPRECATED_MODEL_KEY). Use '{replacement}' instead."
+        )
+    return None
+
+
+def _deprecated_model_response(model: str, *, gemini: bool) -> Optional[JSONResponse]:
+    message = _get_deprecated_model_error(model)
+    if not message:
+        return None
+    content = _build_gemini_error_payload(410, message) if gemini else {
+        "error": {
+            "message": message,
+            "type": "invalid_request_error",
+            "code": "model_deprecated",
+        }
+    }
+    return JSONResponse(status_code=410, content=content)
+
+
 def _build_gemini_error_response_from_handler(payload: Dict[str, Any]) -> JSONResponse:
     error = payload.get("error", {})
     status_code = _get_error_status_code(payload)
@@ -636,6 +884,33 @@ def _build_gemini_error_response_from_handler(payload: Dict[str, Any]) -> JSONRe
         status_code=status_code,
         content=_build_gemini_error_payload(status_code, message),
     )
+
+
+class _ClosingStreamingResponse(StreamingResponse):
+    async def _send_stream(self, send) -> None:
+        async with aclosing(self.body_iterator):
+            await super().stream_response(send)
+
+    async def stream_response(self, send) -> None:
+        # ASGI 2.3 disconnects repeatedly cancel awaits inside Starlette's task
+        # group. Forward cancellation once and join the stream in its own context.
+        stream = asyncio.create_task(self._send_stream(send))
+        try:
+            await asyncio.shield(stream)
+        except asyncio.CancelledError:
+            stream.cancel()
+            with anyio.CancelScope(shield=True):
+                await stream
+            raise
+
+    async def __call__(self, scope, receive, send) -> None:
+        try:
+            await super().__call__(scope, receive, send)
+        finally:
+            # A disconnect can preempt the stream before its first instruction.
+            if hasattr(self.body_iterator, "aclose"):
+                with anyio.CancelScope(shield=True):
+                    await self.body_iterator.aclose()
 
 
 def _extract_openai_message_content(payload: Dict[str, Any]) -> str:
@@ -803,75 +1078,158 @@ async def _convert_openai_stream_chunk_to_gemini_event(
     return f"data: {json.dumps(chunk, ensure_ascii=False)}\n\n"
 
 
-async def _iterate_openai_stream(
+async def _iter_with_keepalive(
+    gen,
+    raw_request: Optional[Request] = None,
+    keepalive_interval: Optional[float] = None,
+    disconnect_check_interval: Optional[float] = None,
+    disconnect_state: Optional[Dict[str, bool]] = None,
+):
+    """Iterate an async generator while emitting SSE keepalives and respecting client disconnects."""
+    interval = keepalive_interval or _positive_interval(
+        15.0, "FLOW2API_SSE_KEEPALIVE_SECONDS"
+    )
+    check_interval = disconnect_check_interval or _get_disconnect_check_interval()
+    watch_disconnect = _has_disconnect_checker(raw_request)
+    loop = asyncio.get_running_loop()
+    next_item = loop.create_future()
+    advance = asyncio.Event()
+
+    # Keep generation and close in the same task. Wait for the client to take
+    # each item before requesting the next one, including the terminal event.
+    async def _produce():
+        try:
+            async for item in gen:
+                next_item.set_result(item)
+                await advance.wait()
+                advance.clear()
+        finally:
+            if hasattr(gen, "aclose"):
+                await gen.aclose()
+
+    producer = None
+    try:
+        while True:
+            if watch_disconnect and await _is_request_disconnected(raw_request):
+                if disconnect_state is not None:
+                    disconnect_state["disconnected"] = True
+                return
+            if producer is None:
+                producer = asyncio.create_task(_produce())
+                next_keepalive_at = loop.time() + interval
+            elif next_item is None:
+                next_item = loop.create_future()
+                advance.set()
+                next_keepalive_at = loop.time() + interval
+
+            remaining = max(0.0, next_keepalive_at - loop.time())
+            timeout = min(remaining, check_interval) if watch_disconnect else remaining
+            done, _ = await asyncio.wait(
+                {producer, next_item},
+                timeout=timeout,
+                return_when=asyncio.FIRST_COMPLETED,
+            )
+            if producer in done:
+                producer.result()
+                return
+            if next_item in done:
+                yield False, next_item.result()
+                next_item = None
+            elif loop.time() >= next_keepalive_at:
+                yield True, ": keepalive\n\n"
+                next_keepalive_at = loop.time() + interval
+    finally:
+        if producer is not None:
+            await _cancel_and_await_task(producer)
+
+
+def _open_generation_stream(
     normalized: NormalizedGenerationRequest,
     base_url_override: Optional[str] = None,
 ):
     handler = _ensure_generation_handler()
-    async for chunk in handler.handle_generation(
+    extra_kwargs: Dict[str, Any] = {}
+    if normalized.target_token_id is not None:
+        extra_kwargs["target_token_id"] = normalized.target_token_id
+    return handler.handle_generation(
         model=normalized.model,
         prompt=normalized.prompt,
         images=normalized.images if normalized.images else None,
         stream=True,
         base_url_override=base_url_override,
         video_media_id=normalized.video_media_id,
-        target_token_id=normalized.target_token_id,
+        **extra_kwargs,
+    )
+
+
+async def _iterate_openai_stream(
+    normalized: NormalizedGenerationRequest,
+    base_url_override: Optional[str] = None,
+    raw_request: Optional[Request] = None,
+):
+    gen = _open_generation_stream(normalized, base_url_override)
+    disconnect_state = {"disconnected": False}
+    async with aclosing(
+        _iter_with_keepalive(
+            gen, raw_request=raw_request, disconnect_state=disconnect_state
+        )
+    ) as keepalive_stream:
+        async for is_keepalive, chunk in keepalive_stream:
+            if is_keepalive:
+                yield chunk
+                continue
+            if chunk.startswith("data: "):
+                yield chunk
+                continue
+
+            payload = _parse_handler_result(chunk)
+            yield f"data: {json.dumps(payload, ensure_ascii=False)}\n\n"
+
+    if not disconnect_state["disconnected"] and not await _is_request_disconnected(
+        raw_request
     ):
-        if chunk.startswith("data: "):
-            yield chunk
-            continue
-
-        payload = _parse_handler_result(chunk)
-        yield f"data: {json.dumps(payload, ensure_ascii=False)}\n\n"
-
-    yield "data: [DONE]\n\n"
+        yield "data: [DONE]\n\n"
 
 
 async def _iterate_gemini_stream(
     normalized: NormalizedGenerationRequest,
     response_model: str,
     base_url_override: Optional[str] = None,
+    raw_request: Optional[Request] = None,
 ):
-    handler = _ensure_generation_handler()
-    async for chunk in handler.handle_generation(
-        model=normalized.model,
-        prompt=normalized.prompt,
-        images=normalized.images if normalized.images else None,
-        stream=True,
-        base_url_override=base_url_override,
-        video_media_id=normalized.video_media_id,
-    ):
-        if chunk.startswith("data: "):
-            payload_text = chunk[6:].strip()
-            if payload_text == "[DONE]":
-                continue
-            payload = _parse_handler_result(payload_text)
-            if "error" in payload:
-                yield (
-                    f"data: {json.dumps(_build_gemini_error_payload(_get_error_status_code(payload), payload['error'].get('message', 'Generation failed')), ensure_ascii=False)}\n\n"
+    async def _events():
+        gen = _open_generation_stream(normalized, base_url_override)
+        async with aclosing(gen):
+            async for chunk in gen:
+                if chunk.startswith("data: "):
+                    payload_text = chunk[6:].strip()
+                    if payload_text == "[DONE]":
+                        continue
+                    payload = _parse_handler_result(payload_text)
+                else:
+                    payload = _parse_handler_result(chunk)
+
+                if "error" in payload:
+                    error = _build_gemini_error_payload(
+                        _get_error_status_code(payload),
+                        payload["error"].get("message", "Generation failed"),
+                    )
+                    yield f"data: {json.dumps(error, ensure_ascii=False)}\n\n"
+                    return
+
+                event = await _convert_openai_stream_chunk_to_gemini_event(
+                    payload,
+                    response_model,
                 )
-                return
+                if event:
+                    yield event
 
-            event = await _convert_openai_stream_chunk_to_gemini_event(
-                payload,
-                response_model,
-            )
-            if event:
-                yield event
-            continue
-
-        payload = _parse_handler_result(chunk)
-        if "error" in payload:
-            yield (
-                f"data: {json.dumps(_build_gemini_error_payload(_get_error_status_code(payload), payload['error'].get('message', 'Generation failed')), ensure_ascii=False)}\n\n"
-            )
-            return
-
-        event = await _convert_openai_stream_chunk_to_gemini_event(
-            payload,
-            response_model,
-        )
-        if event:
+    # Materializing Gemini image parts may require downloads. Include that
+    # work in the heartbeat and disconnect window, not just generation.
+    async with aclosing(
+        _iter_with_keepalive(_events(), raw_request=raw_request)
+    ) as stream:
+        async for _, event in stream:
             yield event
 
 
@@ -1186,6 +1544,12 @@ async def get_gemini_model(model: str, api_key: str = Depends(verify_api_key_fle
     catalog = _get_gemini_model_catalog()
     description = catalog.get(model)
     if not description:
+        deprecated_msg = _get_deprecated_model_error(model)
+        if deprecated_msg:
+            return JSONResponse(
+                status_code=410,
+                content=_build_gemini_error_payload(410, deprecated_msg),
+            )
         return JSONResponse(
             status_code=404,
             content=_build_gemini_error_payload(404, f"Model not found: {model}"),
@@ -1204,6 +1568,9 @@ async def predict_video_long_running(
         "veo-3.1-fast-generate-preview": "Veo 3.1 - Fast",
         "veo-3.1-lite-generate-preview": "Veo 3.1 - Lite",
     }.get(model, model)
+    deprecated = _deprecated_model_response(model, gemini=True)
+    if deprecated:
+        return deprecated
     instances = payload.get("instances")
     if not isinstance(instances, list) or len(instances) != 1 or not isinstance(instances[0], dict):
         return JSONResponse(status_code=400, content=_build_gemini_error_payload(400, "Exactly one video instance is required"))
@@ -1312,6 +1679,10 @@ async def predict_video_long_running(
         }
     )
     resolved = _resolve_request_model(resolution_model, params, images=reference_images or images)
+    if resolved != model:
+        deprecated = _deprecated_model_response(resolved, gemini=True)
+        if deprecated:
+            return deprecated
     model_config = MODEL_CONFIG.get(resolved)
     if not model_config or model_config.get("type") != "video":
         return JSONResponse(status_code=400, content=_build_gemini_error_payload(400, f"Model is not a video model: {model}"))
@@ -1387,15 +1758,26 @@ async def create_chat_completion(
 ):
     """OpenAI-compatible unified generation endpoint."""
     try:
+        deprecated = _deprecated_model_response(request.model, gemini=False)
+        if deprecated:
+            return deprecated
         normalized = await _normalize_openai_request(request, raw_request=raw_request)
+        if normalized.model != request.model:
+            deprecated = _deprecated_model_response(normalized.model, gemini=False)
+            if deprecated:
+                return deprecated
         if not normalized.prompt:
             raise HTTPException(status_code=400, detail="Prompt cannot be empty")
 
         request_base_url = _get_request_base_url(raw_request)
 
         if request.stream:
-            return StreamingResponse(
-                _iterate_openai_stream(normalized, base_url_override=request_base_url),
+            return _ClosingStreamingResponse(
+                _iterate_openai_stream(
+                    normalized,
+                    base_url_override=request_base_url,
+                    raw_request=raw_request,
+                ),
                 media_type="text/event-stream",
                 headers={
                     "Cache-Control": "no-cache",
@@ -1413,6 +1795,7 @@ async def create_chat_completion(
                     base_url_override=request_base_url,
                     video_media_id=normalized.video_media_id,
                     target_token_id=normalized.target_token_id,
+                    raw_request=raw_request,
                 )
             )
         )
@@ -1434,11 +1817,23 @@ async def generate_content(
 ):
     """Gemini official generateContent endpoint."""
     try:
+        deprecated = _deprecated_model_response(model, gemini=True)
+        if deprecated:
+            return deprecated
         normalized = await _normalize_gemini_request(model, request, raw_request=raw_request)
+        if normalized.model != model:
+            deprecated = _deprecated_model_response(normalized.model, gemini=True)
+            if deprecated:
+                return deprecated
         if not normalized.prompt:
             raise HTTPException(status_code=400, detail="Prompt cannot be empty")
 
         request_base_url = _get_request_base_url(raw_request)
+
+        if _has_disconnect_checker(raw_request) and await _is_request_disconnected(
+            raw_request
+        ):
+            raise HTTPException(status_code=499, detail="Client disconnected")
 
         from ..services.local_video_ops import stream_json_with_keepalive
 
@@ -1453,6 +1848,7 @@ async def generate_content(
                             base_url_override=request_base_url,
                             video_media_id=normalized.video_media_id,
                             target_token_id=normalized.target_token_id,
+                            raw_request=raw_request,
                         )
                     )
                 )
@@ -1464,7 +1860,7 @@ async def generate_content(
             except Exception as exc:
                 return _build_gemini_error_payload(500, str(exc))
 
-        return StreamingResponse(
+        return _ClosingStreamingResponse(
             stream_json_with_keepalive(_run_generate_content),
             media_type="application/json",
             headers={
@@ -1497,14 +1893,26 @@ async def stream_generate_content(
 ):
     """Gemini official streamGenerateContent endpoint."""
     try:
+        deprecated = _deprecated_model_response(model, gemini=True)
+        if deprecated:
+            return deprecated
         normalized = await _normalize_gemini_request(model, request, raw_request=raw_request)
+        if normalized.model != model:
+            deprecated = _deprecated_model_response(normalized.model, gemini=True)
+            if deprecated:
+                return deprecated
         if not normalized.prompt:
             raise HTTPException(status_code=400, detail="Prompt cannot be empty")
 
         request_base_url = _get_request_base_url(raw_request)
 
-        return StreamingResponse(
-            _iterate_gemini_stream(normalized, normalized.model, request_base_url),
+        return _ClosingStreamingResponse(
+            _iterate_gemini_stream(
+                normalized,
+                normalized.model,
+                request_base_url,
+                raw_request=raw_request,
+            ),
             media_type="text/event-stream",
             headers={
                 "Cache-Control": "no-cache",
