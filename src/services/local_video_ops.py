@@ -23,9 +23,17 @@ logger = logging.getLogger(__name__)
 
 
 def _map_submission_error(exc: Exception) -> tuple[int, str, str]:
+    reason = " ".join(str(exc).split())[:500] or type(exc).__name__
+    if getattr(exc, "status_code", None) == 410 or "deprecated_model_key" in reason.lower():
+        return (
+            410,
+            "FAILED_PRECONDITION",
+            f"Video model has been deprecated by Google Flow: {reason}",
+        )
+    if getattr(exc, "status_code", None) == 400:
+        return 400, "INVALID_ARGUMENT", reason
     if isinstance(exc, ValueError):
         return 503, "UNAVAILABLE", str(exc) or "No available video token"
-    reason = " ".join(str(exc).split())[:500] or type(exc).__name__
     if "MODEL_ACCESS_DENIED" in reason:
         return (
             403,
